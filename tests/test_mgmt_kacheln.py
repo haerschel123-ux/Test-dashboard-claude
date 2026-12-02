@@ -14,7 +14,7 @@ def _stufen(monkeypatch):
 
 def test_jede_kachel_hat_ein_modul_und_erbt_die_kategorie():
     kacheln = [k for k in bot.FEATURE_MODULES if k.startswith("discord_mgmt.")]
-    assert len(kacheln) == 18 and "discord_mgmt.verifizierung" in kacheln
+    assert len(kacheln) == 19 and "discord_mgmt.verifizierung" in kacheln
     bot.cfg.config["module_tiers"] = {"discord_mgmt": "beta"}
     assert all(bot._module_tier(k) == "beta" for k in kacheln)
     bot.cfg.config["module_tiers"] = {"discord_mgmt": "beta", "discord_mgmt.honeypot": "public"}

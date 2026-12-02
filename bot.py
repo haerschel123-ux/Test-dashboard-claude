@@ -1095,6 +1095,7 @@ FEATURE_MODULES: Dict[str, Dict[str, str]] = {
     "discord_mgmt.livekarte":            {"label": "Live-Karte für Spieler", "gruppe": "Discord Management"},
     "discord_mgmt.kredite":              {"label": "Kredite", "gruppe": "Discord Management"},
     "discord_mgmt.verifizierung":        {"label": "Verifizierung", "gruppe": "Discord Management"},
+    "discord_mgmt.orte_fortschritt":     {"label": "Orte & Fortschritt", "gruppe": "Discord Management"},
     "discord_mgmt.ki_helfer":            {"label": "KI-Helfer", "gruppe": "Discord Management"},
     "discord_mgmt.social_youtube":       {"label": "YouTube", "gruppe": "Discord Management"},
     "discord_mgmt.social_instagram":     {"label": "Instagram", "gruppe": "Discord Management"},
@@ -5774,6 +5775,9 @@ class DayZBot(discord.Client):
         # Wer steht gerade in welcher Zone (Entry/Leave-Erkennung) -
         # (Server, Zone, Spieler) -> Zeitpunkt des Betretens.
         self._zone_drin: Dict[Tuple[str, str, str], float] = {}
+        # Orte & Fortschritt: (Server, Ort-ID, Spielername klein) -> schon erledigt / naechster Versuch fruehestens.
+        self._ort_fertig: set = set()
+        self._ort_retry: Dict[Tuple[str, str, str], float] = {}
         # Letzter Auto-Ban je (Server, Spieler) - ein Ban reicht, auch wenn
         # derselbe Treffer-Hagel mehrere Zeilen erzeugt.
         self._zone_ban_zuletzt: Dict[Tuple[str, str], float] = {}
@@ -7144,6 +7148,10 @@ class DayZBot(discord.Client):
                     px, pz = float(parts[0]), float(parts[1])   # ADM pos = <Ost, Nord, Höhe>
                 except ValueError:
                     continue
+                try:
+                    hoehe: Optional[float] = float(parts[2]) if len(parts) > 2 else None
+                except ValueError:
+                    hoehe = None
                 for zone in zones:
                     zkey = (_sid, str(zone["name"]).strip().lower(), pname)
                     drin = _zone_enthaelt(zone, px, pz)
@@ -7154,6 +7162,10 @@ class DayZBot(discord.Client):
                             await self._zone_ereignis_verarbeiten(
                                 _src, zone, "leave", pname, info.get("position"), None)
                         continue
+                    # Orte & Fortschritt: solange der Spieler im Ort steht (nicht nur beim Betreten - die Hoehe
+                    # kann erst in einer spaeteren Positionsmeldung passen).
+                    if zone.get("entdeckung"):
+                        await self._zone_entdeckung(_src, zone, pname, hoehe)
                     if not war_drin:
                         self._zone_drin[zkey] = now
                         # Betreten: Ereignis-Filter/Bans/Ping laufen ueber den
@@ -7246,6 +7258,54 @@ class DayZBot(discord.Client):
                                       ereignis=("kill" if etype == "kill_pvp" else "hit"))
         except Exception as e:  # noqa: BLE001 – darf den Dispatch nie stoeren
             log.error(f"[ZONE] Ereignis-Prüfung fehlgeschlagen: {e}")
+
+    async def _zone_entdeckung(self, conn: Optional[ServerConnection], zone: Dict, pname: str,
+                               hoehe: Optional[float]) -> None:
+        """Orte & Fortschritt: Ein verknuepfter Spieler steht in einer Zone mit aktiver Entdeckung -> Rolle geben,
+        Channel freischalten, Entdeckung merken. Fehler stoeren die Zonen-Pruefung nie."""
+        try:
+            e = _ort_einstellung(zone)
+            if conn is None or not (e["aktiv"] and e["id"] and e["role_id"]):
+                return
+            if e["y_min"] is not None and (hoehe is None or hoehe < e["y_min"]):
+                return
+            if e["y_max"] is not None and (hoehe is None or hoehe > e["y_max"]):
+                return
+            key = (conn.service_id, e["id"], pname.lower())
+            if key in self._ort_fertig:
+                return
+            jetzt = time.time()
+            if jetzt - self._ort_retry.get(key, 0.0) < 0:
+                return
+            gid = _ort_guild_id(conn, zone)
+            guild = self.get_guild(gid) if gid else None
+            if guild is None:
+                return
+            links = db.links_for_name(pname, gid)
+            if not links:
+                self._ort_retry[key] = jetzt + 60       # nicht verknuepft: in einer Minute wieder schauen
+                if len(self._ort_retry) > 20000:
+                    self._ort_retry.clear()
+                return
+            alle_ok = True
+            for link in links:
+                uid = int(link["user_id"])
+                db.ort_entdeckung_add(gid, e["id"], uid, pname, str(zone["name"]), "auto")
+                if db.ort_entdeckung_status(gid, e["id"], uid) == "entzogen":
+                    continue                              # vom Team entzogen: nie automatisch zurueck
+                problem = await _rolle_geben(guild, uid, e["role_id"], f"Ort entdeckt: {zone['name']}")
+                if problem is not None:
+                    alle_ok = False
+                    log.warning(f"[ORTE] Rolle für {pname} ({zone['name']}) nicht vergeben: {problem[0]}")
+                    continue
+                if e["channel_id"]:
+                    await _ort_kanal_freischalten(guild, e["channel_id"], guild.get_role(e["role_id"]), e["kanal_sperren"])
+            if alle_ok:
+                self._ort_fertig.add(key)
+            else:
+                self._ort_retry[key] = jetzt + 600
+        except Exception as ex:  # noqa: BLE001
+            log.error(f"[ORTE] Entdeckung fehlgeschlagen: {ex}")
 
     async def _zone_ereignis_verarbeiten(self, conn: Optional[ServerConnection], zone: Dict,
                                          key: str, pname: str, pos_str: Optional[str],
@@ -31483,6 +31543,19 @@ class EconomyDB:
                 erstellt   REAL    NOT NULL,
                 ablauf     REAL    NOT NULL,
                 benutzt    INTEGER NOT NULL DEFAULT 0)""")
+            # Orte & Fortschritt: wer hat welchen Ort entdeckt. ort_id = stabile Kennung der Entdeckungs-Einstellung einer Zone,
+            # status "ok" = Rolle vergeben, "entzogen" = vom Team entzogen (wird nicht automatisch neu vergeben).
+            c.execute("""CREATE TABLE IF NOT EXISTS ort_entdeckung (
+                guild_id    INTEGER NOT NULL,
+                ort_id      TEXT    NOT NULL,
+                user_id     INTEGER NOT NULL,
+                ingame_name TEXT    NOT NULL DEFAULT '',
+                ort_name    TEXT    NOT NULL DEFAULT '',
+                ts          REAL    NOT NULL,
+                quelle      TEXT    NOT NULL DEFAULT 'auto',
+                status      TEXT    NOT NULL DEFAULT 'ok',
+                PRIMARY KEY (guild_id, ort_id, user_id))""")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_ort_entdeckung_user ON ort_entdeckung (guild_id, user_id)")
             # Kredite (experimentell): je Kredit ein Schnappschuss der angenommenen Bedingungen (Strafen, Belohnung, Pfand-Ort).
             c.execute("""CREATE TABLE IF NOT EXISTS kredite (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -33545,6 +33618,76 @@ class EconomyDB:
             self._conn.execute("UPDATE verif_status SET haupt_id=NULL WHERE haupt_id=?", (uid,))
             self._conn.execute("UPDATE verif_ereignis SET haupt_id=NULL WHERE haupt_id=?", (uid,))
             self._conn.commit()
+
+    # ── Orte & Fortschritt ──
+    def ort_entdeckung_add(self, guild_id: int, ort_id: str, user_id: int, ingame_name: str, ort_name: str,
+                           quelle: str = "auto") -> bool:
+        """Merkt die Entdeckung vor. True = neu angelegt, False = gab es schon (egal mit welchem Status)."""
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO ort_entdeckung (guild_id, ort_id, user_id, ingame_name, ort_name, ts, quelle, status) "
+                "VALUES (?,?,?,?,?,?,?,'ok')",
+                (int(guild_id), str(ort_id), int(user_id), str(ingame_name)[:64], str(ort_name)[:40], time.time(), str(quelle)[:10]))
+            self._conn.commit()
+            return cur.rowcount == 1
+
+    def ort_entdeckung_status(self, guild_id: int, ort_id: str, user_id: int) -> Optional[str]:
+        with self._lock:
+            row = self._conn.execute("SELECT status FROM ort_entdeckung WHERE guild_id=? AND ort_id=? AND user_id=?",
+                                     (int(guild_id), str(ort_id), int(user_id))).fetchone()
+        return str(row["status"]) if row is not None else None
+
+    def ort_entdeckung_status_setzen(self, guild_id: int, ort_id: str, user_id: int, status: str,
+                                     ingame_name: str = "", ort_name: str = "", quelle: str = "manuell") -> None:
+        """Setzt den Status; legt den Eintrag an, falls es ihn noch nicht gibt (z. B. Entzug vor der ersten Entdeckung)."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO ort_entdeckung (guild_id, ort_id, user_id, ingame_name, ort_name, ts, quelle, status) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (int(guild_id), str(ort_id), int(user_id), str(ingame_name)[:64], str(ort_name)[:40], time.time(), str(quelle)[:10], str(status)))
+            self._conn.execute("UPDATE ort_entdeckung SET status=? WHERE guild_id=? AND ort_id=? AND user_id=?",
+                               (str(status), int(guild_id), str(ort_id), int(user_id)))
+            self._conn.commit()
+
+    def ort_entdeckung_liste(self, guild_ids: List[int], ort_id: Optional[str] = None, q: str = "", limit: int = 200) -> List[Dict[str, Any]]:
+        guilds = [int(g) for g in guild_ids]
+        if not guilds:
+            return []
+        sql = ("SELECT * FROM ort_entdeckung WHERE guild_id IN (" + ",".join("?" * len(guilds)) + ")")
+        arg: List[Any] = list(guilds)
+        if ort_id:
+            sql += " AND ort_id=?"; arg.append(str(ort_id))
+        q = str(q or "").strip().lower()[:60]
+        if q:
+            sql += " AND (instr(lower(ingame_name), ?) > 0 OR CAST(user_id AS TEXT) = ?)"; arg += [q, q]
+        sql += " ORDER BY ts DESC LIMIT ?"; arg.append(max(1, min(int(limit), 500)))
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(sql, arg).fetchall()]
+
+    def ort_entdeckung_zaehlen(self, guild_ids: List[int]) -> Dict[str, int]:
+        guilds = [int(g) for g in guild_ids]
+        if not guilds:
+            return {}
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT ort_id, COUNT(*) AS n FROM ort_entdeckung WHERE status='ok' AND guild_id IN (" + ",".join("?" * len(guilds)) + ") GROUP BY ort_id",
+                guilds).fetchall()
+        return {str(r["ort_id"]): int(r["n"]) for r in rows}
+
+    def ort_entdeckung_von_nutzer(self, guild_id: int, user_id: int) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(
+                "SELECT * FROM ort_entdeckung WHERE guild_id=? AND user_id=?", (int(guild_id), int(user_id))).fetchall()]
+
+    def ort_entdeckung_loeschen(self, guild_id: int, user_id: int, ort_id: Optional[str] = None) -> int:
+        with self._lock:
+            if ort_id:
+                cur = self._conn.execute("DELETE FROM ort_entdeckung WHERE guild_id=? AND user_id=? AND ort_id=?",
+                                         (int(guild_id), int(user_id), str(ort_id)))
+            else:
+                cur = self._conn.execute("DELETE FROM ort_entdeckung WHERE guild_id=? AND user_id=?", (int(guild_id), int(user_id)))
+            self._conn.commit()
+            return int(cur.rowcount)
 
     def rad_gewinn_verweis(self, gewinn_id: int, verweis: str) -> None:
         with self._lock:
@@ -41345,7 +41488,7 @@ _MGMT_PFAD_KACHEL: Dict[str, str] = {
     "reaction-roles": "reaction_roles", "tickets": "ticket_tool",
     "level": "level_system", "honeypot": "honeypot", "wortfilter": "wortfilter",
     "gluecksrad": "gluecksrad", "livekarte": "livekarte", "kredite": "kredite",
-    "verifizierung": "verifizierung", "ki-helfer": "ki_helfer",
+    "verifizierung": "verifizierung", "ki-helfer": "ki_helfer", "orte": "orte_fortschritt",
 }
 
 
@@ -46768,6 +46911,7 @@ def _discord_mgmt_payload(conn: "ServerConnection") -> Dict[str, Any]:
             "livekarte": {"enabled": _livekarte_einstellungen(conn)["modus"] != "team"},
             "kredite": {"enabled": bool(_kredit_einstellungen(conn)["enabled"])},
             "verifizierung": {"enabled": bool(_verif_einstellungen(conn)["enabled"])},
+            "orte_fortschritt": {"enabled": _orte_aktiv_zaehler(conn) > 0},
             "ki_helfer": {"enabled": bool(_ki_einstellungen(conn)["befehl_aktiv"]
                                           or _ki_einstellungen(conn)["ticket_aktiv"])},
             **{f"social_{p}": {"enabled": _social_aktiv(conn, p)} for p in _SOCIAL_PLATTFORMEN}}
@@ -51019,6 +51163,382 @@ async def privacy_lens(interaction: discord.Interaction, on: bool):
 
 
 bot.tree.add_command(privacy_group)
+
+# ══════════════════════════════════════════════════════════════
+#  Discord Management: Orte & Fortschritt
+#  Jede Zone kann zum "Ort" werden: wer dort (mit passender Hoehe) steht und per /link verknuepft ist, bekommt eine Rolle
+#  und sieht einen privaten Channel. Die Einstellung steckt in zone["entdeckung"] (der Zonen-Editor fasst sie nicht an).
+#  Erkennung: die Positionen aus der PlayerList im ADM-Log (alle 5 Minuten) - kein Echtzeit-Tracking.
+# ══════════════════════════════════════════════════════════════
+_ORT_HOEHE_GRENZE = 5000.0
+_ORT_MAX_ZONEN = 50
+
+
+def _ort_id_zahl(wert: Any) -> Optional[int]:
+    try:
+        i = int(wert)
+    except (TypeError, ValueError):
+        return None
+    return i if i > 0 else None
+
+
+def _ort_hoehe(wert: Any) -> Optional[float]:
+    if wert in (None, ""):
+        return None
+    try:
+        f = float(wert)
+    except (TypeError, ValueError):
+        return None
+    return round(f, 1) if math.isfinite(f) else None
+
+
+def _ort_einstellung(zone: Any) -> Dict[str, Any]:
+    e = zone.get("entdeckung") if isinstance(zone, dict) else None
+    e = e if isinstance(e, dict) else {}
+    return {"id": str(e.get("id") or ""), "aktiv": bool(e.get("aktiv", False)),
+            "role_id": _ort_id_zahl(e.get("role_id")), "channel_id": _ort_id_zahl(e.get("channel_id")),
+            "y_min": _ort_hoehe(e.get("y_min")), "y_max": _ort_hoehe(e.get("y_max")),
+            "kanal_sperren": bool(e.get("kanal_sperren", True))}
+
+
+def _ort_guild_id(conn: Any, zone: Dict) -> int:
+    """Die Discord-Guild eines Ortes: die der Zone, sofern sie zu diesem Server gehoert - sonst die erste zugeordnete."""
+    gids = [int(g) for g in (getattr(conn, "guild_ids", None) or [])]
+    z = _ort_id_zahl(zone.get("guild_id"))
+    if z is not None and z in gids:
+        return z
+    return gids[0] if gids else 0
+
+
+def _orte_aktiv_zaehler(conn: Any) -> int:
+    try:
+        return sum(1 for z in _zones(conn) if isinstance(z, dict) and _ort_einstellung(z)["aktiv"])
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+async def _ort_kanal_freischalten(guild: Any, channel_id: int, role: Any, sperren: bool = False) -> str:
+    """Rolle darf den Channel sehen und lesen; mit ``sperren`` ist er fuer @everyone unsichtbar (der Bot behaelt seinen Zugriff).
+    'ok' / 'kein_channel' / 'keine_rechte' / 'fehler'."""
+    ch = guild.get_channel(int(channel_id)) if channel_id else None
+    if ch is None or role is None:
+        return "kein_channel"
+    try:
+        if sperren:
+            # Zuerst den Zugriff des Bots sichern, sonst sperrt er sich selbst aus.
+            await ch.set_permissions(guild.me, view_channel=True, send_messages=True, read_message_history=True, reason="Orte & Fortschritt")
+            await ch.set_permissions(guild.default_role, view_channel=False, reason="Orte & Fortschritt")
+        await ch.set_permissions(role, view_channel=True, read_message_history=True, reason="Orte & Fortschritt")
+    except discord.Forbidden:
+        return "keine_rechte"
+    except discord.HTTPException:
+        return "fehler"
+    return "ok"
+
+
+async def _orte_gate(request: web.Request, recht: str):
+    """(Server-Verbindung, None) oder (None, Fehlerantwort) - gleiche Pruefungen wie die uebrigen Management-Kacheln."""
+    conn, denied = _session_conn(request, "discord_mgmt")
+    if denied is not None:
+        return None, denied
+    denied = await _modul_pruefen("discord_mgmt", request, conn)
+    if denied is not None:
+        return None, denied
+    denied = await _dash_gate(request, conn, "discord_mgmt", recht)
+    if denied is not None:
+        return None, denied
+    return conn, None
+
+
+async def _orte_zonen_recht(request: web.Request, conn: Any, aktion: str) -> Optional[web.Response]:
+    """Orte anlegen/umbenennen/verschieben/loeschen sind Zonen-Aenderungen: dafuer gilt auch das Modul und die Berechtigung der Zonen."""
+    denied = await _modul_pruefen("zones", request, conn)
+    if denied is not None:
+        return denied
+    return await _dash_gate(request, conn, "zones", aktion)
+
+
+def _orte_geometrie(data: Dict[str, Any], conn: Any, alt: Optional[Dict] = None) -> Tuple[Optional[Tuple[float, float, float]], Optional[str]]:
+    """(x, z, radius) aus der Anfrage (fehlende Werte aus der bestehenden Zone) oder ein Fehlertext."""
+    try:
+        x = float(data.get("x", (alt or {}).get("x", 0.0)))
+        z = float(data.get("z", (alt or {}).get("z", 0.0)))
+        radius = float(data.get("radius", (alt or {}).get("radius", 0.0)))
+    except (TypeError, ValueError):
+        return None, "x, z und radius müssen Zahlen sein."
+    fehler = _validate_zone_geometry(x, z, radius, float(_world_size(conn.get("map_name", "ChernarusPlus"))))
+    if fehler:
+        return None, fehler.replace("❌", "").strip()
+    return (round(x, 1), round(z, 1), round(radius, 1)), None
+
+
+def _orte_name_pruefen(conn: Any, name: Any, alt: Optional[Dict] = None) -> Tuple[str, Optional[str]]:
+    n = str(name or "").strip()
+    if not n or len(n) > _ZONE_MAX_NAME:
+        return n, f"Der Name fehlt oder ist länger als {_ZONE_MAX_NAME} Zeichen."
+    fremd = _find(n, conn)
+    if fremd and fremd is not alt:
+        return n, f"Es gibt schon einen Ort/eine Zone namens „{n}“."
+    return n, None
+
+
+def _orte_view(conn: Any) -> Dict[str, Any]:
+    zahlen = db.ort_entdeckung_zaehlen(list(conn.guild_ids))
+    orte = []
+    for z in _zones(conn):
+        if not isinstance(z, dict) or not z.get("name"):
+            continue
+        e = _ort_einstellung(z)
+        orte.append({"zone": str(z["name"]), "typ": z.get("type") or "circular",
+                     "x": z.get("x"), "z": z.get("z"), "radius": z.get("radius"),
+                     "zone_aktiv": _zone_aktiv(z), "aktiv": e["aktiv"],
+                     "role_id": str(e["role_id"]) if e["role_id"] else None,
+                     "channel_id": str(e["channel_id"]) if e["channel_id"] else None,
+                     "y_min": e["y_min"], "y_max": e["y_max"], "kanal_sperren": e["kanal_sperren"], "anzahl": zahlen.get(e["id"], 0) if e["id"] else 0})
+    return {"orte": orte, "hoehe_grenze": _ORT_HOEHE_GRENZE, "intervall_minuten": 5}
+
+
+def _ort_zone_finden(conn: Any, name: Any) -> Optional[Dict]:
+    n = str(name or "").strip().lower()
+    return next((z for z in _zones(conn) if isinstance(z, dict) and str(z.get("name", "")).strip().lower() == n), None)
+
+
+async def get_discord_mgmt_orte(request: web.Request) -> web.Response:
+    conn, denied = await _orte_gate(request, "view")
+    if denied is not None:
+        return denied
+    return ok(_orte_view(conn))
+
+
+async def post_discord_mgmt_orte(request: web.Request) -> web.Response:
+    """Entdeckungs-Einstellung EINER Zone speichern."""
+    conn, denied = await _orte_gate(request, "edit")
+    if denied is not None:
+        return denied
+    denied = _dash_rate_limited(request, "discord_mgmt.orte", 10)
+    if denied is not None:
+        return denied
+    data = await body(request)
+    if not isinstance(data, dict):
+        return err("Ungültige Anfrage.")
+    zone = _ort_zone_finden(conn, data.get("zone"))
+    if zone is None:
+        return err("Diese Zone gibt es nicht.", 404)
+    gid = _ort_guild_id(conn, zone)
+    guild = bot.get_guild(gid) if gid else None
+    if guild is None:
+        return err("Für diese Zone ist kein Discord-Server erreichbar.", 409)
+    neu_name, neu_geo = str(zone["name"]), None
+    if ("name" in data and str(data.get("name") or "").strip() != str(zone["name"])) or (
+            zone.get("type", "circular") == "circular"
+            and any(k in data and _ort_hoehe(data.get(k)) != zone.get(k) for k in ("x", "z", "radius"))):
+        denied = await _orte_zonen_recht(request, conn, "edit")
+        if denied is not None:
+            return denied
+        if "name" in data:
+            neu_name, fehler = _orte_name_pruefen(conn, data.get("name"), zone)
+            if fehler:
+                return err(fehler)
+        if zone.get("type", "circular") == "circular":
+            neu_geo, fehler = _orte_geometrie(data, conn, zone)
+            if fehler:
+                return err(fehler)
+    aktiv = bool(data.get("aktiv", False))
+    role_id = _ort_id_zahl(data.get("role_id")) if data.get("role_id") else None
+    channel_id = _ort_id_zahl(data.get("channel_id")) if data.get("channel_id") else None
+    if data.get("role_id") and role_id is None or data.get("channel_id") and channel_id is None:
+        return err("Ungültige Rolle oder Channel.")
+    hoehen = []
+    for k in ("y_min", "y_max"):
+        roh = data.get(k)
+        h = _ort_hoehe(roh)
+        if roh not in (None, "") and (h is None or abs(h) > _ORT_HOEHE_GRENZE):
+            return err(f"Die Höhe muss eine Zahl zwischen -{int(_ORT_HOEHE_GRENZE)} und {int(_ORT_HOEHE_GRENZE)} sein.")
+        hoehen.append(h)
+    if hoehen[0] is not None and hoehen[1] is not None and hoehen[0] > hoehen[1]:
+        return err("„Höhe von“ darf nicht größer sein als „Höhe bis“.")
+    role = guild.get_role(role_id) if role_id else None
+    if aktiv:
+        if role_id is None:
+            return err("Bitte eine Rolle wählen, die beim Entdecken vergeben wird.")
+        problem = _rolle_vergebbar(guild, role)
+        if problem is not None:
+            return err(problem[0])
+    if channel_id and guild.get_channel(channel_id) is None:
+        return err("Diesen Channel gibt es auf dem Discord-Server nicht.")
+    alt = zone.get("entdeckung") if isinstance(zone.get("entdeckung"), dict) else {}
+    zone["entdeckung"] = {"id": str(alt.get("id") or secrets.token_hex(4)), "aktiv": aktiv,
+                          "role_id": role_id, "channel_id": channel_id, "y_min": hoehen[0], "y_max": hoehen[1],
+                          "kanal_sperren": bool(data.get("kanal_sperren", True))}
+    alter_name = str(zone["name"])
+    zone["name"] = neu_name
+    if neu_geo is not None:
+        zone["x"], zone["z"], zone["radius"] = neu_geo
+    _zones_save(conn)
+    if neu_name != alter_name or neu_geo is not None:
+        _reset_zone_state(alter_name, conn)             # naechste Position bewertet den Ort komplett neu
+        _reset_zone_state(neu_name, conn)
+    kanal = "ok"
+    if aktiv and channel_id and role is not None:
+        kanal = await _ort_kanal_freischalten(guild, channel_id, role, zone["entdeckung"]["kanal_sperren"])
+    _audit_add("dashboard", _audit_actor(_sess_get(request)), "Discord-Management aktualisiert", f"orte · {zone['name']} · {conn.name}")
+    antwort = _orte_view(conn)
+    antwort["kanal"] = kanal
+    return ok(antwort)
+
+
+async def post_discord_mgmt_orte_neu(request: web.Request) -> web.Response:
+    """Neuen Ort (= kreisfoermige Zone ohne Pings) anlegen."""
+    conn, denied = await _orte_gate(request, "edit")
+    if denied is not None:
+        return denied
+    denied = await _orte_zonen_recht(request, conn, "create")
+    if denied is not None:
+        return denied
+    denied = _dash_rate_limited(request, "discord_mgmt.orte.neu", 10)
+    if denied is not None:
+        return denied
+    data = await body(request)
+    if not isinstance(data, dict):
+        return err("Ungültige Anfrage.")
+    if not conn.guild_ids:
+        return err("Für diesen Server ist noch kein Discord-Server zugeordnet – der Bot-Betreiber schaltet ihn frei.", 409)
+    name, fehler = _orte_name_pruefen(conn, data.get("name"))
+    if fehler:
+        return err(fehler)
+    geo, fehler = _orte_geometrie(data, conn)
+    if fehler:
+        return err(fehler)
+    if len(_zones(conn)) >= _ORT_MAX_ZONEN:
+        return err(f"Höchstens {_ORT_MAX_ZONEN} Orte/Zonen je Server.")
+    zonen = _zones(conn)
+    zonen.append({"name": name, "type": "circular", "x": geo[0], "z": geo[1], "radius": geo[2], "channel_id": None,
+                  "guild_id": conn.guild_ids[0], "active": True, "ping_on_detect": False,
+                  "ping_role_ids": [], "manage_role_ids": [], "allowlist": []})
+    _ensure_zone_ids(zonen)
+    _zones_save(conn)
+    _audit_add("dashboard", _audit_actor(_sess_get(request)), "Discord-Management aktualisiert", f"orte neu · {name} · {conn.name}")
+    return ok(_orte_view(conn))
+
+
+async def post_discord_mgmt_orte_loeschen(request: web.Request) -> web.Response:
+    """Ort (= Zone) loeschen. Die Rollen der Spieler bleiben; der Verlauf bleibt unter dem alten Namen sichtbar."""
+    conn, denied = await _orte_gate(request, "edit")
+    if denied is not None:
+        return denied
+    denied = await _orte_zonen_recht(request, conn, "delete")
+    if denied is not None:
+        return denied
+    denied = _dash_rate_limited(request, "discord_mgmt.orte.loeschen", 5)
+    if denied is not None:
+        return denied
+    data = await body(request)
+    zone = _ort_zone_finden(conn, data.get("zone") if isinstance(data, dict) else None)
+    if zone is None:
+        return err("Diese Zone gibt es nicht.", 404)
+    name = str(zone["name"])
+    _zones(conn).remove(zone)
+    _zones_save(conn)
+    _reset_zone_state(name, conn)
+    _audit_add("dashboard", _audit_actor(_sess_get(request)), "Discord-Management aktualisiert", f"orte gelöscht · {name} · {conn.name}")
+    return ok(_orte_view(conn))
+
+
+def _ort_mitglied_id(wert: Any) -> Optional[int]:
+    return _ort_id_zahl(wert) if isinstance(wert, (str, int)) and not isinstance(wert, bool) else None
+
+
+async def get_discord_mgmt_orte_verlauf(request: web.Request) -> web.Response:
+    conn, denied = await _orte_gate(request, "view")
+    if denied is not None:
+        return denied
+    ort_id = None
+    if request.query.get("zone"):
+        zone = _ort_zone_finden(conn, request.query.get("zone"))
+        if zone is None:
+            return err("Diese Zone gibt es nicht.", 404)
+        ort_id = _ort_einstellung(zone)["id"] or "-"
+    zeilen = db.ort_entdeckung_liste(list(conn.guild_ids), ort_id, request.query.get("q", ""), 200)
+    aktuell = {_ort_einstellung(z)["id"]: str(z["name"]) for z in _zones(conn)
+               if isinstance(z, dict) and z.get("name") and _ort_einstellung(z)["id"]}
+    return ok({"eintraege": [{"zone": aktuell.get(r["ort_id"], r["ort_name"]), "zone_da": r["ort_id"] in aktuell,
+                              "user_id": str(r["user_id"]), "name": r["ingame_name"],
+                              "ts": r["ts"], "quelle": r["quelle"], "status": r["status"]} for r in zeilen]})
+
+
+async def _orte_manuell(request: web.Request, aktion: str) -> web.Response:
+    conn, denied = await _orte_gate(request, "edit")
+    if denied is not None:
+        return denied
+    denied = _dash_rate_limited(request, "discord_mgmt.orte.manuell", 10)
+    if denied is not None:
+        return denied
+    data = await body(request)
+    if not isinstance(data, dict):
+        return err("Ungültige Anfrage.")
+    uid = _ort_mitglied_id(data.get("user_id"))
+    if uid is None:
+        return err("Bitte ein Mitglied wählen.")
+    if aktion == "reset" and not data.get("zone"):
+        zonen = [z for z in _zones(conn) if isinstance(z, dict)]
+    else:
+        zone = _ort_zone_finden(conn, data.get("zone"))
+        if zone is None:
+            return err("Diese Zone gibt es nicht.", 404)
+        zonen = [zone]
+    ausgefuehrt = 0
+    for zone in zonen:
+        e = _ort_einstellung(zone)
+        if not e["id"]:
+            continue
+        gid = _ort_guild_id(conn, zone)
+        guild = bot.get_guild(gid) if gid else None
+        if guild is None:
+            return err("Für diese Zone ist kein Discord-Server erreichbar.", 409)
+        grund = f"Orte & Fortschritt ({aktion}) durch {_audit_actor(_sess_get(request))}"
+        if aktion == "geben":
+            if not e["role_id"]:
+                return err("Für diesen Ort ist noch keine Rolle eingestellt.")
+            problem = await _rolle_geben(guild, uid, e["role_id"], grund)
+            if problem is not None:
+                return err(problem[0])
+            db.ort_entdeckung_status_setzen(gid, e["id"], uid, "ok", "", str(zone["name"]), "manuell")
+            if e["channel_id"]:
+                await _ort_kanal_freischalten(guild, e["channel_id"], guild.get_role(e["role_id"]), e["kanal_sperren"])
+            ausgefuehrt += 1
+        elif aktion == "entziehen":
+            if e["role_id"] and await _rolle_nehmen(guild, uid, e["role_id"], grund) == "fehler":
+                return err("Discord hat das Entziehen der Rolle abgelehnt (Berechtigung oder Rollen-Reihenfolge).")
+            db.ort_entdeckung_status_setzen(gid, e["id"], uid, "entzogen", "", str(zone["name"]), "manuell")
+            ausgefuehrt += 1
+        else:                                             # reset: Rolle weg UND Eintrag loeschen - neu entdeckbar
+            gab_es = any(r["ort_id"] == e["id"] for r in db.ort_entdeckung_von_nutzer(gid, uid))
+            if not gab_es:
+                continue
+            if e["role_id"] and await _rolle_nehmen(guild, uid, e["role_id"], grund) == "fehler":
+                return err("Discord hat das Entziehen einer Rolle abgelehnt (Berechtigung oder Rollen-Reihenfolge).")
+            ausgefuehrt += db.ort_entdeckung_loeschen(gid, uid, e["id"])
+    # Zwischenspeicher des Bots leeren, damit ein Zuruecksetzen sofort wieder greifen kann
+    if bot is not None:
+        for k in [k for k in bot._ort_fertig if k[0] == conn.service_id]:
+            bot._ort_fertig.discard(k)
+        for k in [k for k in bot._ort_retry if k[0] == conn.service_id]:
+            bot._ort_retry.pop(k, None)
+    _audit_add("dashboard", _audit_actor(_sess_get(request)), "Discord-Management aktualisiert", f"orte {aktion} · {uid} · {conn.name}")
+    return ok({"anzahl": ausgefuehrt})
+
+
+async def post_discord_mgmt_orte_geben(request: web.Request) -> web.Response:
+    return await _orte_manuell(request, "geben")
+
+
+async def post_discord_mgmt_orte_entziehen(request: web.Request) -> web.Response:
+    return await _orte_manuell(request, "entziehen")
+
+
+async def post_discord_mgmt_orte_reset(request: web.Request) -> web.Response:
+    return await _orte_manuell(request, "reset")
+
 
 # ══════════════════════════════════════════════════════════════
 #  Discord Management: Social-Benachrichtigungen (YouTube, Instagram, TikTok, X)
@@ -59373,6 +59893,14 @@ def build_app() -> web.Application:
     r.add_get("/api/discord-management/gluecksrad/items", get_discord_mgmt_rad_items)
     r.add_get("/api/discord-management/gluecksrad/klassen", get_discord_mgmt_rad_klassen)
     r.add_post("/api/discord-management/gluecksrad/event-vorlage", post_discord_mgmt_rad_event_vorlage)
+    r.add_get("/api/discord-management/orte", get_discord_mgmt_orte)
+    r.add_post("/api/discord-management/orte", post_discord_mgmt_orte)
+    r.add_get("/api/discord-management/orte/verlauf", get_discord_mgmt_orte_verlauf)
+    r.add_post("/api/discord-management/orte/neu", post_discord_mgmt_orte_neu)
+    r.add_post("/api/discord-management/orte/loeschen", post_discord_mgmt_orte_loeschen)
+    r.add_post("/api/discord-management/orte/geben", post_discord_mgmt_orte_geben)
+    r.add_post("/api/discord-management/orte/entziehen", post_discord_mgmt_orte_entziehen)
+    r.add_post("/api/discord-management/orte/reset", post_discord_mgmt_orte_reset)
     r.add_get("/api/discord-management/verifizierung", get_discord_mgmt_verif)
     r.add_post("/api/discord-management/verifizierung", post_discord_mgmt_verif)
     r.add_get("/api/discord-management/verifizierung/suche", get_discord_mgmt_verif_suche)
@@ -60318,6 +60846,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "4d077e250e154e08b2168fd1e2a7bc83e7e5b0a819f47d582c88f1002dea3682",
         "8ddecf765939de704a15ed41f319d5d6b4c93503944cc2c5116fcbdc2ae0d105",
         "bc53b4eefe8140bbb6a1ff30a2155c394984ce35313d54ad4e6164c7b7bffcde",
+        "3e8f3446b769d3d35f95bf691ffdf82beebbaff95872170c285fb2869780f93f",
     ),
     "app.js": (
         "bbffe58380f061fc4c8db16114c0d531174f974a2f3e07d8148ba123d8103b83",
@@ -60598,6 +61127,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "28474d80965ebf4645b9ffe0006f7271bd77ed37042dcc6a94950049eb6a1c1b",
         "f1e6e15c4391a063ea942c744141cf154a364beb251e76a28ae82f50b1a76062",
         "61102b9a3048b07301672090b521acb732b3e0c5255681d719ce09ac74ab2218",
+        "5e5d5e3ec7e9bc2f1179bd50493a198067ad70c09b5d991ce3331dbe29ff7a1a",
     ),
     "map.js": (
         "e5e0b3a512c5badc65c97c088b47bb27ae38552789603fb846af64b363ae464b",
