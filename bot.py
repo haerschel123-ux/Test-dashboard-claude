@@ -5088,7 +5088,7 @@ connections = ConnectionRegistry()
 # ihrer eigenen, noch nicht zugeordneten Guild zu benutzen). Die
 # Owner+Guild-Pruefung in _bypass_zugriff_pruefen() gilt weiterhin unabhaengig
 # davon.
-_PREMIUM_FREE_COMMANDS = ("setup", "hilfe", "ping", "bypass")
+_PREMIUM_FREE_COMMANDS = ("setup", "hilfe", "ping", "bypass", "lookup")
 
 def _premium_missing_text(interaction: discord.Interaction) -> str:
     return _t(
@@ -10041,6 +10041,127 @@ async def bypass_list(interaction: discord.Interaction):
                  f"🔓 Active Bypasses ({len(aktive)})"),
         description="\n".join(zeilen), color=0xE67E22)
     await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+# ── /lookup: Nutzer-ID <-> @Benutzername (nur Bot-Eigentuemer, nur im Haupt-Discord, Antwort nur fuer ihn sichtbar) ──
+_LOOKUP_ID_RE = re.compile(r"^<?@?!?(\d{15,21})>?$")
+
+
+async def _lookup_embed(interaction: discord.Interaction, uid: int) -> discord.Embed:
+    """Alles, was der Bot ueber dieses Konto weiss - ohne IP-Adressen oder Hashes."""
+    emb = discord.Embed(title=f"🔎 {uid}", color=0x3498DB)
+    user = None
+    try:
+        user = await bot.fetch_user(uid)
+    except discord.NotFound:
+        emb.description = _t(interaction, "❌ Zu dieser ID gibt es kein Discord-Konto.", "❌ No Discord account exists for this ID.")
+    except discord.HTTPException as e:
+        emb.description = _t(interaction, f"⚠️ Discord hat die Abfrage abgelehnt (Fehler {getattr(e, 'status', '?')}).",
+                             f"⚠️ Discord rejected the lookup (error {getattr(e, 'status', '?')}).")
+    if user is not None:
+        emb.title = f"🔎 @{user.name}"
+        emb.add_field(name=_t(interaction, "Benutzername", "Username"), value=f"@{discord.utils.escape_markdown(user.name)}", inline=True)
+        emb.add_field(name=_t(interaction, "Anzeigename", "Display name"),
+                      value=discord.utils.escape_markdown(user.global_name or "—"), inline=True)
+        emb.add_field(name="ID", value=f"`{user.id}`", inline=True)
+        emb.add_field(name=_t(interaction, "Konto erstellt", "Account created"),
+                      value=f"<t:{int(discord.utils.snowflake_time(user.id).timestamp())}:F>", inline=True)
+        emb.add_field(name="Bot", value=_t(interaction, "ja", "yes") if user.bot else _t(interaction, "nein", "no"), inline=True)
+        try:
+            emb.set_thumbnail(url=user.display_avatar.url)
+        except Exception:  # noqa: BLE001
+            pass
+    gemeinsam = []
+    for g in list(getattr(bot, "guilds", []) or []):
+        m = g.get_member(uid)
+        if m is not None:
+            nick = getattr(m, "nick", None)
+            gemeinsam.append(f"{discord.utils.escape_markdown(g.name)}" + (f" ({discord.utils.escape_markdown(nick)})" if nick else ""))
+    if gemeinsam:
+        emb.add_field(name=_t(interaction, "Auf diesen Servern (mit dem Bot)", "On these servers (with the bot)"),
+                      value="\n".join(gemeinsam[:10])[:1000] + (f"\n… +{len(gemeinsam) - 10}" if len(gemeinsam) > 10 else ""), inline=False)
+    zust = (cfg.consent or {}).get(str(uid))
+    if isinstance(zust, dict):
+        ts = zust.get("ts")
+        emb.add_field(name=_t(interaction, "Dashboard-Zustimmung", "Dashboard consent"),
+                      value=(f"<t:{int(ts)}:F> · " if isinstance(ts, (int, float)) and ts > 0 else "") + f"{_t(interaction, 'Version', 'version')} {zust.get('version', '?')}"
+                            + (f" · {discord.utils.escape_markdown(str(zust['name']))}" if zust.get("name") else ""), inline=False)
+    links = db.links_alle_von_nutzer(uid)
+    if links:
+        zeilen = []
+        for l in links[:12]:
+            g = bot.get_guild(int(l["guild_id"]))
+            zeilen.append(f"{'⭐ ' if l['is_main'] else '• '}`{l['ingame_name']}` – {discord.utils.escape_markdown(g.name) if g else l['guild_id']}")
+        emb.add_field(name=_t(interaction, "DayZ-Namen (/link)", "DayZ names (/link)"), value="\n".join(zeilen)[:1000], inline=False)
+    try:
+        konto = db.verif_konto(uid)
+        if konto is not None:
+            jetzt = time.time()
+            gruppe = db.verif_gruppe(uid, seit=_verif_seit(jetzt))
+            konten = db.verif_konten(gruppe)
+            haupt = _verif_hauptaccount(gruppe, jetzt)
+            zeilen = [("👑 " if u == haupt else "• ") + _verif_konto_text(u, konten) for u in gruppe[:10]]
+            if len(gruppe) > 10:
+                zeilen.append(f"… +{len(gruppe) - 10}")
+            emb.add_field(name=_t(interaction, f"Verifizierung – {len(gruppe)} verknüpfte(s) Konto/Konten", f"Verification – {len(gruppe)} linked account(s)"),
+                          value="\n".join(zeilen)[:1000], inline=False)
+            lens = _verif_lens(uid, _BYPASS_HAUPT_GUILD_ID)
+            if not lens.get("lens_aus"):
+                emb.add_field(name="Lens", value=(f"{_t(interaction, 'Punkte', 'Score')}: **{lens['punkte']}/100** · "
+                                                  f"{_t(interaction, 'Kontoalter', 'account age')}: {lens['konto_alter_tage']} d · "
+                                                  f"Bans/Kicks: {lens['bans_andere_server']}/{lens['kicks_andere_server']}"), inline=False)
+    except Exception as e:  # noqa: BLE001
+        log.debug(f"[LOOKUP] Verifizierungsdaten nicht lesbar: {e}")
+    if len(emb.fields) == 0 and not emb.description:
+        emb.description = _t(interaction, "Der Bot kennt dieses Konto nicht.", "The bot does not know this account.")
+    return emb
+
+
+def _lookup_treffer(suche: str) -> List[Tuple[int, str]]:
+    """Name -> [(ID, Anzeige)]: Mitglieder aller Server des Bots, bekannte Verifizierungs-Konten und /link-Namen."""
+    q = suche.strip().lstrip("@").lower()
+    gefunden: Dict[int, str] = {}
+    if not q:
+        return []
+    for g in list(getattr(bot, "guilds", []) or []):
+        for m in list(getattr(g, "members", []) or []):
+            namen = [getattr(m, "name", ""), getattr(m, "global_name", None) or "", getattr(m, "display_name", "") or ""]
+            if any(q in str(n).lower() for n in namen if n):
+                gefunden.setdefault(int(m.id), f"@{m.name}" + (f" ({m.global_name})" if getattr(m, "global_name", None) else ""))
+    for k in db.verif_konto_suche(q):
+        gefunden.setdefault(int(k["user_id"]), str(k["name"]))
+    for l in db.links_suche_name(q):
+        gefunden.setdefault(int(l["user_id"]), f"DayZ: {l['ingame_name']}")
+    # Dashboard-Nutzer, die den Nutzungsbedingungen zugestimmt haben (auch wenn sie in keinem Discord des Bots sind)
+    for uid, e in list((cfg.consent or {}).items()):
+        if isinstance(e, dict) and q in str(e.get("name") or "").lower() and str(uid).isdigit():
+            gefunden.setdefault(int(uid), f"{e.get('name')} (Dashboard)")
+    return list(gefunden.items())[:10]
+
+
+@bot.tree.command(name="lookup", description=app_commands.locale_str("🔎 (Nur Bot-Eigentümer) Discord-ID ↔ @Benutzername nachschlagen"),
+                  guild=discord.Object(id=_BYPASS_HAUPT_GUILD_ID))
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(suche="Nutzer-ID, @Benutzername, Anzeigename oder DayZ-Name")
+async def cmd_lookup(interaction: discord.Interaction, suche: str):
+    await interaction.response.defer(ephemeral=True)
+    fehler = await _bypass_zugriff_pruefen(interaction)
+    if fehler is not None:
+        return await interaction.followup.send(fehler, ephemeral=True)
+    suche = str(suche or "").strip()
+    m = _LOOKUP_ID_RE.match(suche)
+    if m:
+        return await interaction.followup.send(embed=await _lookup_embed(interaction, int(m.group(1))), ephemeral=True)
+    treffer = _lookup_treffer(suche)
+    if not treffer:
+        return await interaction.followup.send(_t(interaction, "❌ Niemand gefunden. Der Bot kennt nur Mitglieder seiner Server, verifizierte Konten und /link-Namen.",
+                                                  "❌ Nobody found. The bot only knows members of its servers, verified accounts and /link names."), ephemeral=True)
+    if len(treffer) == 1:
+        return await interaction.followup.send(embed=await _lookup_embed(interaction, treffer[0][0]), ephemeral=True)
+    emb = discord.Embed(title=_t(interaction, f"🔎 {len(treffer)} Treffer", f"🔎 {len(treffer)} matches"), color=0x3498DB,
+                        description="\n".join(f"`{uid}` – {discord.utils.escape_markdown(name)}" for uid, name in treffer)[:3900])
+    emb.set_footer(text=_t(interaction, "Gib die ID ein, um alles zu einem Konto zu sehen.", "Enter the ID to see everything about one account."))
+    await interaction.followup.send(embed=emb, ephemeral=True)
 
 
 # bypass_group traegt sein eigenes guild_ids=[...] - add_command() landet
@@ -32914,6 +33035,31 @@ class EconomyDB:
             return list(self._conn.execute(
                 "SELECT * FROM links WHERE guild_id=? AND user_id=? "
                 "ORDER BY is_main DESC, created_at ASC", (guild_id, user_id)).fetchall())
+
+    def links_alle_von_nutzer(self, user_id: int) -> List[Dict[str, Any]]:
+        """Alle /link-Verknuepfungen dieses Discord-Kontos ueber alle Guilds (nur fuer den Bot-Eigentuemer-Befehl /lookup)."""
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(
+                "SELECT guild_id, ingame_name, is_main FROM links WHERE user_id=? ORDER BY guild_id, is_main DESC", (int(user_id),)).fetchall()]
+
+    def links_suche_name(self, q: str, limit: int = 10) -> List[Dict[str, Any]]:
+        """Verknuepfungen, deren Ingame-Name den Text enthaelt (ohne LIKE-Sonderzeichen-Probleme) - nur fuer /lookup."""
+        q = str(q or "").strip().lower()[:40]
+        if not q:
+            return []
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(
+                "SELECT guild_id, user_id, ingame_name FROM links WHERE instr(lower(ingame_name), ?) > 0 LIMIT ?",
+                (q, max(1, min(int(limit), 25)))).fetchall()]
+
+    def verif_konto_suche(self, q: str, limit: int = 10) -> List[Dict[str, Any]]:
+        """Bekannte Verifizierungs-Konten nach Namen - nur fuer /lookup."""
+        q = str(q or "").strip().lower()[:40]
+        if not q:
+            return []
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(
+                "SELECT user_id, name FROM verif_konto WHERE instr(lower(name), ?) > 0 LIMIT ?", (q, max(1, min(int(limit), 25)))).fetchall()]
 
     def get_main_link_by_user(self, guild_id: int, user_id: int) -> Optional[sqlite3.Row]:
         """Nur der Hauptaccount dieses Users - fuer Stellen, die absichtlich
