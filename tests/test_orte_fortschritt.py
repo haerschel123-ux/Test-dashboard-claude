@@ -35,15 +35,21 @@ class Kanal:
             raise discord.Forbidden(_R(), "nein")
         self.rechte.append((ziel.id, kw))
 
+    async def edit(self, category=None, sync_permissions=None, reason=None):
+        if self.kaputt:
+            raise discord.Forbidden(_R(), "nein")
+        self.category = category
+        self.verschoben = getattr(self, "verschoben", 0) + 1
+
 
 class Kategorie:
     def __init__(self, id_, name):
-        self.id, self.name, self.type = id_, name, discord.ChannelType.category
+        self.id, self.name, self.type, self.kaputt = id_, name, discord.ChannelType.category, False
 
-    async def set_permissions(self, ziel, reason=None, **kw):
+    async def edit(self, name=None, reason=None):
         if self.kaputt:
             raise discord.Forbidden(_R(), "nein")
-        self.rechte.append((ziel.id, kw))
+        self.name = name
 
 
 class Mitglied:
@@ -541,3 +547,84 @@ def test_anlegen_nur_im_eigenen_discord(ort):
 def test_kategorien_im_payload(ort):
     d = api("GET", "/api/discord-management/orte", _admin(ort.welt))[1]["data"]
     assert d["kategorien"] == [{"id": str(KAT), "name": "Story"}]
+
+
+# ── Kategorie bleibt sichtbar: anzeigen, verschieben, umbenennen ────────
+def _mit_kategorie(ort):
+    ort.gilde.channels[KANAL].category = ort.gilde.kategorien[KAT]
+    return _speichern(ort)
+
+
+def test_aktuelle_kategorie_wird_angezeigt(ort):
+    _speichern(ort)
+    o = api("GET", "/api/discord-management/orte", _admin(ort.welt))[1]["data"]["orte"][0]
+    assert o["kategorie_id"] is None and o["kategorie_name"] is None                  # Channel liegt lose
+    _mit_kategorie(ort)
+    o = api("GET", "/api/discord-management/orte", _admin(ort.welt))[1]["data"]["orte"][0]
+    assert (o["kategorie_id"], o["kategorie_name"]) == (str(KAT), "Story")             # nach dem Neu-Öffnen wieder da
+
+
+def test_unveraenderte_kategorie_macht_nichts(ort):
+    _mit_kategorie(ort)
+    st, d = _speichern(ort, kategorie_id=str(KAT))
+    assert st == 200 and d["data"]["erstellt"]["verschoben"] is None and getattr(ort.gilde.channels[KANAL], "verschoben", 0) == 0
+    assert ort.gilde.angelegt == []
+
+
+def test_vorhandenen_channel_in_andere_kategorie_verschieben(ort):
+    ort.gilde.kategorien[9101] = Kategorie(9101, "Neu")
+    _mit_kategorie(ort)
+    st, d = _speichern(ort, kategorie_id="9101")
+    assert st == 200 and d["data"]["erstellt"]["verschoben"] == f"#kanal{KANAL}"
+    assert ort.gilde.channels[KANAL].category.id == 9101
+    st, d = _speichern(ort, kategorie_neu="Ganz neu")                                  # neuer Name: Kategorie anlegen + verschieben
+    assert ort.gilde.channels[KANAL].category.name == "Ganz neu" and d["data"]["erstellt"]["kategorie"] == "Ganz neu"
+    assert d["data"]["orte"][0]["kategorie_name"] == "Ganz neu"
+
+
+def test_verschieben_ohne_rechte_meldet_es_und_speichert_trotzdem(ort):
+    ort.gilde.kategorien[9101] = Kategorie(9101, "Neu")
+    _mit_kategorie(ort)
+    ort.gilde.channels[KANAL].kaputt = True
+    st, d = _speichern(ort, kategorie_id="9101")
+    assert st == 200 and d["data"]["kanal"] == "keine_rechte" and ort.gilde.channels[KANAL].category.id == KAT
+
+
+def _umbenennen(ort, sid=None, **kw):
+    daten = {"zone": "Relay", "name": "Neuer Name"}
+    daten.update(kw)
+    return api("POST", "/api/discord-management/orte/kategorie", sid or _admin(ort.welt), daten)
+
+
+def test_kategorie_umbenennen(ort):
+    _mit_kategorie(ort)
+    st, d = _umbenennen(ort, name="  Story: Orte  ")
+    assert st == 200 and ort.gilde.kategorien[KAT].name == "Story: Orte"
+    assert d["data"]["orte"][0]["kategorie_name"] == "Story: Orte" and d["data"]["kategorien"][0]["name"] == "Story: Orte"
+
+
+@pytest.mark.parametrize("kw", [{"name": ""}, {"name": "x" * 101}, {"name": "a\nb"}, {"zone": "Nix"}])
+def test_umbenennen_ungueltig(ort, kw):
+    _mit_kategorie(ort)
+    st, d = _umbenennen(ort, **kw)
+    assert st in (400, 404) and ort.gilde.kategorien[KAT].name == "Story", d
+
+
+def test_umbenennen_ohne_kategorie_ohne_rechte_oder_verboten(ort):
+    _speichern(ort)
+    assert "keiner Kategorie" in _umbenennen(ort)[1]["error"]                          # Channel liegt lose
+    _mit_kategorie(ort)
+    ort.gilde.me.guild_permissions.manage_channels = False
+    assert "Kanäle verwalten" in _umbenennen(ort)[1]["error"]
+    ort.gilde.me.guild_permissions.manage_channels = True
+    ort.gilde.kategorien[KAT].kaputt = True
+    assert _umbenennen(ort)[0] == 400 and ort.gilde.kategorien[KAT].name == "Story"
+
+
+def test_umbenennen_nur_die_kategorie_des_eigenen_ortes(ort):
+    _mit_kategorie(ort)
+    ort.gilde.kategorien[9200] = Kategorie(9200, "Fremd")
+    _umbenennen(ort, kategorie_id="9200")                                              # ein mitgeschicktes Fremd-Ziel wird ignoriert
+    assert ort.gilde.kategorien[9200].name == "Fremd" and ort.gilde.kategorien[KAT].name == "Neuer Name"
+    sid_b = _admin(ort.welt, gid=G_B, conn="b", admin=False)
+    assert _umbenennen(ort, sid_b)[0] == 404 and ort.bot.gilden[G_B].kategorien[KAT].name == "Story"

@@ -51441,12 +51441,15 @@ def _orte_view(conn: Any) -> Dict[str, Any]:
         if not isinstance(z, dict) or not z.get("name"):
             continue
         e = _ort_einstellung(z)
+        zg = bot.get_guild(_ort_guild_id(conn, z)) if bot is not None else None
+        kat = getattr(zg.get_channel(e["channel_id"]), "category", None) if (zg is not None and e["channel_id"]) else None
         orte.append({"zone": str(z["name"]), "typ": z.get("type") or "circular",
                      "x": z.get("x"), "z": z.get("z"), "radius": z.get("radius"),
                      "zone_aktiv": _zone_aktiv(z), "aktiv": e["aktiv"],
                      "role_id": str(e["role_id"]) if e["role_id"] else None,
                      "channel_id": str(e["channel_id"]) if e["channel_id"] else None,
-                     "y_min": e["y_min"], "y_max": e["y_max"], "kanal_sperren": e["kanal_sperren"], "anzahl": zahlen.get(e["id"], 0) if e["id"] else 0})
+                     "y_min": e["y_min"], "y_max": e["y_max"], "kanal_sperren": e["kanal_sperren"], "anzahl": zahlen.get(e["id"], 0) if e["id"] else 0,
+                     "kategorie_id": str(kat.id) if kat is not None else None, "kategorie_name": str(kat.name) if kat is not None else None})
     g = bot.get_guild(int(conn.guild_ids[0])) if bot is not None and getattr(conn, "guild_ids", None) else None
     kategorien = [{"id": str(c.id), "name": c.name} for c in (getattr(g, "categories", None) or [])]
     return {"orte": orte, "hoehe_grenze": _ORT_HOEHE_GRENZE, "intervall_minuten": 5, "kategorien": kategorien}
@@ -51536,7 +51539,7 @@ async def post_discord_mgmt_orte(request: web.Request) -> web.Response:
     if channel_id and guild.get_channel(channel_id) is None:
         return err("Diesen Channel gibt es auf dem Discord-Server nicht.")
     grund = f"Orte & Fortschritt – {_audit_actor(_sess_get(request))}"
-    erstellt: Dict[str, Optional[str]] = {"rolle": None, "channel": None, "kategorie": None}
+    erstellt: Dict[str, Optional[str]] = {"rolle": None, "channel": None, "kategorie": None, "verschoben": None}
     kanal_fehler = None
     role = guild.get_role(role_id) if role_id else None
     if role_neu:
@@ -51554,6 +51557,16 @@ async def post_discord_mgmt_orte(request: web.Request) -> web.Response:
     problem = _rolle_vergebbar(guild, role) if (aktiv or role_neu) else None
     if problem is not None:
         return err(problem[0])
+    async def kategorie_holen() -> Any:
+        """Gewaehlte Kategorie oder (bei neuem Namen) die gleichnamige bzw. neu angelegte."""
+        kategorie = guild.get_channel(kat_id) if kat_id else None
+        if kat_neu:
+            kategorie = next((c for c in (getattr(guild, "categories", None) or []) if str(c.name).lower() == kat_neu.lower()), None)
+            if kategorie is None:
+                kategorie = await guild.create_category(kat_neu, reason=grund)
+                erstellt["kategorie"] = kat_neu
+        return kategorie
+
     neuer_channel = False
     if channel_neu:
         cname = _ort_kanalname(channel_neu)
@@ -51562,12 +51575,7 @@ async def post_discord_mgmt_orte(request: web.Request) -> web.Response:
             channel_id = int(vorh.id)
         else:
             try:
-                kategorie = guild.get_channel(kat_id) if kat_id else None
-                if kat_neu:
-                    kategorie = next((c for c in (getattr(guild, "categories", None) or []) if str(c.name).lower() == kat_neu.lower()), None)
-                    if kategorie is None:
-                        kategorie = await guild.create_category(kat_neu, reason=grund)
-                        erstellt["kategorie"] = kat_neu
+                kategorie = await kategorie_holen()
                 rechte = {}
                 if bool(data.get("kanal_sperren", True)):
                     rechte[guild.default_role] = discord.PermissionOverwrite(view_channel=False)
@@ -51579,6 +51587,18 @@ async def post_discord_mgmt_orte(request: web.Request) -> web.Response:
                 kanal_fehler = "keine_rechte"
             except discord.HTTPException:
                 kanal_fehler = "fehler"
+    if channel_id and not neuer_channel and kanal_fehler is None and (kat_id or kat_neu):
+        # Vorhandener Channel mit anderer Kategorie: dorthin verschieben (unveraenderte Kategorie = nichts tun).
+        ch_alt = guild.get_channel(channel_id)
+        try:
+            kategorie = await kategorie_holen()
+            if ch_alt is not None and kategorie is not None and getattr(getattr(ch_alt, "category", None), "id", None) != kategorie.id:
+                await ch_alt.edit(category=kategorie, sync_permissions=False, reason=grund)
+                erstellt["verschoben"] = "#" + str(ch_alt.name)
+        except discord.Forbidden:
+            kanal_fehler = "keine_rechte"
+        except discord.HTTPException:
+            kanal_fehler = "fehler"
     alt = zone.get("entdeckung") if isinstance(zone.get("entdeckung"), dict) else {}
     zone["entdeckung"] = {"id": str(alt.get("id") or secrets.token_hex(4)), "aktiv": aktiv,
                           "role_id": role_id, "channel_id": channel_id, "y_min": hoehen[0], "y_max": hoehen[1],
@@ -51599,6 +51619,40 @@ async def post_discord_mgmt_orte(request: web.Request) -> web.Response:
     antwort["kanal"] = kanal
     antwort["erstellt"] = erstellt
     return ok(antwort)
+
+
+async def post_discord_mgmt_orte_kategorie(request: web.Request) -> web.Response:
+    """Die Kategorie, in der der Channel dieses Ortes liegt, umbenennen (nur diese - nie eine beliebige Kategorie)."""
+    conn, denied = await _orte_gate(request, "edit")
+    if denied is not None:
+        return denied
+    denied = _dash_rate_limited(request, "discord_mgmt.orte.kategorie", 10)
+    if denied is not None:
+        return denied
+    data = await body(request)
+    zone = _ort_zone_finden(conn, data.get("zone") if isinstance(data, dict) else None)
+    if zone is None:
+        return err("Diese Zone gibt es nicht.", 404)
+    guild = bot.get_guild(_ort_guild_id(conn, zone)) if bot is not None else None
+    if guild is None:
+        return err("Für diese Zone ist kein Discord-Server erreichbar.", 409)
+    e = _ort_einstellung(zone)
+    kat = getattr(guild.get_channel(e["channel_id"]), "category", None) if e["channel_id"] else None
+    if kat is None:
+        return err("Der Channel dieses Ortes liegt in keiner Kategorie.")
+    name = str(data.get("name") or "").strip()
+    if not name or len(name) > 100 or any(c in name for c in "\n\r\t\x00"):
+        return err("Der Name fehlt oder ist länger als 100 Zeichen.")
+    if not getattr(getattr(getattr(guild, "me", None), "guild_permissions", None), "manage_channels", False):
+        return err("Dem Bot fehlt die Berechtigung „Kanäle verwalten“, um die Kategorie umzubenennen.")
+    try:
+        await kat.edit(name=name, reason=f"Orte & Fortschritt – {_audit_actor(_sess_get(request))}")
+    except discord.Forbidden:
+        return err("Discord hat das Umbenennen abgelehnt (Recht „Kanäle verwalten“).")
+    except discord.HTTPException as ex:
+        return err(f"Discord hat das Umbenennen abgelehnt (Fehler {getattr(ex, 'status', '?')}).")
+    _audit_add("dashboard", _audit_actor(_sess_get(request)), "Discord-Management aktualisiert", f"orte kategorie umbenannt · {name} · {conn.name}")
+    return ok(_orte_view(conn))
 
 
 async def post_discord_mgmt_orte_neu(request: web.Request) -> web.Response:
@@ -60110,6 +60164,7 @@ def build_app() -> web.Application:
     r.add_get("/api/discord-management/orte", get_discord_mgmt_orte)
     r.add_post("/api/discord-management/orte", post_discord_mgmt_orte)
     r.add_get("/api/discord-management/orte/verlauf", get_discord_mgmt_orte_verlauf)
+    r.add_post("/api/discord-management/orte/kategorie", post_discord_mgmt_orte_kategorie)
     r.add_post("/api/discord-management/orte/neu", post_discord_mgmt_orte_neu)
     r.add_post("/api/discord-management/orte/loeschen", post_discord_mgmt_orte_loeschen)
     r.add_post("/api/discord-management/orte/geben", post_discord_mgmt_orte_geben)
@@ -61343,6 +61398,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "61102b9a3048b07301672090b521acb732b3e0c5255681d719ce09ac74ab2218",
         "5e5d5e3ec7e9bc2f1179bd50493a198067ad70c09b5d991ce3331dbe29ff7a1a",
         "e89aca894a224e39556fb1ade4c81aaf32bca7d7641990e89845a9f1c0c382ae",
+        "b921e8c7925fbf4a6bec564fa49989d323513a6be2a6a400a23d009e8d8698eb",
     ),
     "map.js": (
         "e5e0b3a512c5badc65c97c088b47bb27ae38552789603fb846af64b363ae464b",
