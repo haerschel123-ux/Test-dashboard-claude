@@ -10,7 +10,7 @@ from test_spieler_dashboard import G_A, G_B, U, ANDERER, api, welt  # noqa: F401
 from test_airstrike import servers  # noqa: F401 - Fixture
 from test_gluecksrad import _admin
 
-ROLLE, ROLLE_HOCH, KANAL, KANAL2 = 7001, 7002, 8001, 8002
+ROLLE, ROLLE_HOCH, KANAL, KANAL2, KAT = 7001, 7002, 8001, 8002, 8100
 
 
 class _R:
@@ -26,8 +26,19 @@ class Rolle:
 
 
 class Kanal:
-    def __init__(self, id_, kaputt=False):
-        self.id, self.rechte, self.kaputt = id_, [], kaputt
+    def __init__(self, id_, kaputt=False, name=None):
+        self.id, self.rechte, self.kaputt, self.name = id_, [], kaputt, name or f"kanal{id_}"
+        self.type, self.overwrites, self.category = discord.ChannelType.text, {}, None
+
+    async def set_permissions(self, ziel, reason=None, **kw):
+        if self.kaputt:
+            raise discord.Forbidden(_R(), "nein")
+        self.rechte.append((ziel.id, kw))
+
+
+class Kategorie:
+    def __init__(self, id_, name):
+        self.id, self.name, self.type = id_, name, discord.ChannelType.category
 
     async def set_permissions(self, ziel, reason=None, **kw):
         if self.kaputt:
@@ -38,7 +49,7 @@ class Kanal:
 class Mitglied:
     def __init__(self, uid):
         self.id, self.roles = uid, []
-        self.guild_permissions = types.SimpleNamespace(manage_roles=True, administrator=False)
+        self.guild_permissions = types.SimpleNamespace(manage_roles=True, manage_channels=True, administrator=False)
         self.top_role = Rolle(0, 100)
 
     async def add_roles(self, *rollen, reason=None):
@@ -53,17 +64,57 @@ class Mitglied:
 class Gilde:
     def __init__(self, gid):
         self.id = gid
-        self.roles = {ROLLE: Rolle(ROLLE, 5), ROLLE_HOCH: Rolle(ROLLE_HOCH, 200)}
+        self.rollen = {ROLLE: Rolle(ROLLE, 5), ROLLE_HOCH: Rolle(ROLLE_HOCH, 200)}
         self.channels = {KANAL: Kanal(KANAL), KANAL2: Kanal(KANAL2, kaputt=True)}
+        self.kategorien = {KAT: Kategorie(KAT, "Story")}
+        self.verboten, self.angelegt, self._n = set(), [], 9000
         self.members = {U: Mitglied(U), ANDERER: Mitglied(ANDERER)}
         self.me = Mitglied(1)
         self.default_role = Rolle(G_A, 0)
 
+    @property
+    def roles(self):
+        return list(self.rollen.values())
+
+    @property
+    def text_channels(self):
+        return list(self.channels.values())
+
+    @property
+    def categories(self):
+        return list(self.kategorien.values())
+
     def get_role(self, rid):
-        return self.roles.get(int(rid))
+        return self.rollen.get(int(rid))
 
     def get_channel(self, cid):
-        return self.channels.get(int(cid))
+        return self.channels.get(int(cid)) or self.kategorien.get(int(cid))
+
+    def _neu(self, art):
+        self._n += 1
+        if art in self.verboten:
+            raise discord.Forbidden(_R(), "nein")
+        return self._n
+
+    async def create_role(self, name, permissions=None, reason=None):
+        r = Rolle(self._neu("rolle"), 1)
+        r.name, r.permissions = name, permissions
+        self.rollen[r.id] = r
+        self.angelegt.append(("rolle", name))
+        return r
+
+    async def create_category(self, name, reason=None):
+        k = Kategorie(self._neu("kategorie"), name)
+        self.kategorien[k.id] = k
+        self.angelegt.append(("kategorie", name))
+        return k
+
+    async def create_text_channel(self, name, overwrites=None, category=None, reason=None):
+        k = Kanal(self._neu("channel"), name=name)
+        k.overwrites, k.category = overwrites or {}, category
+        self.channels[k.id] = k
+        self.angelegt.append(("channel", name))
+        return k
 
     def get_member(self, uid):
         return self.members.get(int(uid))
@@ -205,10 +256,10 @@ def test_rolle_bleibt_nach_dem_verlassen(ort):
 def test_fehlgeschlagene_vergabe_wird_wiederholt(ort):
     _speichern(ort)
     bot.db.link_user(G_A, U, "Spieler1")
-    ort.gilde.roles[ROLLE].position = 500                            # Bot darf die Rolle (noch) nicht vergeben
+    ort.gilde.rollen[ROLLE].position = 500                           # Bot darf die Rolle (noch) nicht vergeben
     _stehen(ort)
     assert ort.gilde.members[U].roles == []
-    ort.gilde.roles[ROLLE].position = 5
+    ort.gilde.rollen[ROLLE].position = 5
     ort.bot._ort_retry.clear()
     _stehen(ort, n=2)
     assert [r.id for r in ort.gilde.members[U].roles] == [ROLLE]
@@ -396,3 +447,97 @@ def test_sperren_beim_entdecken_und_ohne_rechte(ort):
     assert (G_A, {"view_channel": False}) in ort.gilde.channels[KANAL].rechte     # auch beim Entdecken sichergestellt
     st, d = _speichern(ort, channel_id=str(KANAL2))                                # Bot darf den Channel nicht ändern
     assert st == 200 and d["data"]["kanal"] == "keine_rechte"
+
+
+# ── Rolle / Channel / Kategorie bei Bedarf anlegen ──────────────────────
+def _neu_speichern(ort, sid=None, **kw):
+    daten = {"zone": "Relay", "aktiv": True, "role_id": None, "channel_id": None}
+    daten.update(kw)
+    return api("POST", "/api/discord-management/orte", sid or _admin(ort.welt), daten)
+
+
+def test_neue_rolle_wird_angelegt_und_gespeichert(ort):
+    st, d = _neu_speichern(ort, role_neu="zonen Entdecker")
+    assert st == 200, d
+    assert ort.gilde.angelegt == [("rolle", "zonen Entdecker")] and d["data"]["erstellt"]["rolle"] == "zonen Entdecker"
+    rid = ort.conn.data["zones"][0]["entdeckung"]["role_id"]
+    assert ort.gilde.rollen[rid].name == "zonen Entdecker" and rid not in (ROLLE, ROLLE_HOCH)
+    assert not ort.gilde.rollen[rid].permissions.value                                 # ohne irgendwelche Rechte
+    assert d["data"]["orte"][0]["role_id"] == str(rid)
+    ort.gilde.angelegt.clear()
+    st, d = _neu_speichern(ort, role_neu="ZONEN entdecker")                            # gibt es schon -> nicht doppelt anlegen
+    assert st == 200 and ort.gilde.angelegt == [] and ort.conn.data["zones"][0]["entdeckung"]["role_id"] == rid
+    assert d["data"]["erstellt"]["rolle"] is None
+
+
+def test_neue_rolle_wirkt_bei_der_entdeckung(ort):
+    _neu_speichern(ort, role_neu="Entdecker")
+    bot.db.link_user(G_A, U, "Spieler1")
+    _stehen(ort)
+    assert [r.name for r in ort.gilde.members[U].roles] == ["Entdecker"]
+
+
+def test_neuer_channel_mit_neuer_kategorie_und_rechten(ort):
+    st, d = _neu_speichern(ort, role_neu="Entdecker", channel_neu="Entdecker zone 1", kategorie_neu="Story Orte")
+    assert st == 200, d
+    assert ort.gilde.angelegt == [("rolle", "Entdecker"), ("kategorie", "Story Orte"), ("channel", "entdecker-zone-1")]
+    e = ort.conn.data["zones"][0]["entdeckung"]
+    kanal = ort.gilde.channels[e["channel_id"]]
+    assert kanal.name == "entdecker-zone-1" and kanal.category.name == "Story Orte" and d["data"]["erstellt"]["channel"] == "#entdecker-zone-1"
+    zugriff = {getattr(k, "id", k): v for k, v in kanal.overwrites.items()}
+    assert zugriff[e["role_id"]].view_channel is True and zugriff[1].view_channel is True and zugriff[G_A].view_channel is False
+
+
+def test_neuer_channel_in_bestehender_kategorie_und_ohne_sperre(ort):
+    st, d = _neu_speichern(ort, role_id=str(ROLLE), channel_neu="Fundort", kategorie_id=str(KAT), kanal_sperren=False)
+    assert st == 200, d
+    kanal = ort.gilde.channels[ort.conn.data["zones"][0]["entdeckung"]["channel_id"]]
+    assert kanal.category.id == KAT and G_A not in {getattr(k, "id", k) for k in kanal.overwrites}
+    assert [a for a in ort.gilde.angelegt] == [("channel", "fundort")]
+
+
+def test_vorhandener_channel_wird_nicht_doppelt_angelegt(ort):
+    ort.gilde.channels[KANAL].name = "entdecker-zone-1"
+    st, d = _neu_speichern(ort, role_id=str(ROLLE), channel_neu="Entdecker Zone 1")
+    assert st == 200 and ort.gilde.angelegt == [] and ort.conn.data["zones"][0]["entdeckung"]["channel_id"] == KANAL
+
+
+@pytest.mark.parametrize("kw,verboten,text", [
+    ({"role_neu": "X"}, {"rolle"}, "Rolle"),
+    ({"role_id": str(ROLLE), "channel_neu": "x", "kategorie_id": "99999"}, set(), "Kategorie"),
+    ({"channel_neu": "x"}, set(), "Rolle"),                                             # Channel braucht eine Rolle
+    ({"role_id": str(ROLLE), "channel_neu": "!!!"}, set(), "Channel-Name"),
+    ({"role_neu": "x" * 101}, set(), "100 Zeichen"),
+    ({"role_neu": "a\nb"}, set(), "Zeilenumbr"),
+])
+def test_anlegen_ungueltig_oder_verboten(ort, kw, verboten, text):
+    ort.gilde.verboten = verboten
+    st, d = _neu_speichern(ort, **kw)
+    assert st == 400 and text in d["error"], (st, d)
+    assert ort.gilde.angelegt == [] and "entdeckung" not in ort.conn.data["zones"][0]
+
+
+def test_ohne_bot_rechte_wird_nichts_angelegt(ort):
+    ort.gilde.me.guild_permissions.manage_roles = False
+    assert "Rollen verwalten" in _neu_speichern(ort, role_neu="X")[1]["error"]
+    ort.gilde.me.guild_permissions.manage_roles, ort.gilde.me.guild_permissions.manage_channels = True, False
+    assert "Kanäle verwalten" in _neu_speichern(ort, role_id=str(ROLLE), channel_neu="x")[1]["error"]
+    assert ort.gilde.angelegt == [] and "entdeckung" not in ort.conn.data["zones"][0]
+
+
+def test_channel_anlegen_scheitert_rolle_bleibt_erhalten(ort):
+    ort.gilde.verboten = {"channel"}
+    st, d = _neu_speichern(ort, role_neu="Entdecker", channel_neu="Neu")
+    assert st == 200 and d["data"]["kanal"] == "keine_rechte" and d["data"]["erstellt"]["channel"] is None
+    e = ort.conn.data["zones"][0]["entdeckung"]
+    assert e["channel_id"] is None and ort.gilde.rollen[e["role_id"]].name == "Entdecker"      # die Rolle ging nicht verloren
+
+
+def test_anlegen_nur_im_eigenen_discord(ort):
+    _neu_speichern(ort, role_neu="Entdecker", channel_neu="Neu")
+    assert ort.bot.gilden[G_B].angelegt == [] and len(ort.gilde.angelegt) == 2
+
+
+def test_kategorien_im_payload(ort):
+    d = api("GET", "/api/discord-management/orte", _admin(ort.welt))[1]["data"]
+    assert d["kategorien"] == [{"id": str(KAT), "name": "Story"}]
