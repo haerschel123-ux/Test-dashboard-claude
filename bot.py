@@ -275,6 +275,25 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     ],
     "nitrado_whitelist_category": "",
     "nitrado_whitelist_key":      "",
+    "_anleitung_whitelist_schalter": [
+        "/whitelist enable|disable schalten den Whitelist-Schalter der Nitrado-Servereinstellungen",
+        "(Auto-Erkennung: Key mit 'whitelist' und Wert true/false). Findet der Bot den falschen",
+        "oder keinen Schalter, hier Kategorie und Key eintragen – sonst leer.",
+        "/prioritylist nutzt das Feld 'Priorisierte Spieler' (Auto-Erkennung: Key mit 'priorit')."
+    ],
+    "nitrado_whitelist_schalter_category": "",
+    "nitrado_whitelist_schalter_key":      "",
+    "nitrado_prioritylist_category":       "",
+    "nitrado_prioritylist_key":            "",
+    "_anleitung_kartenwechsel": [
+        "Der Kartenwechsel (Auto-Aufgabe) setzt die Karte in den Nitrado-Servereinstellungen",
+        "(Auto-Erkennung: Feld mission/map). nitrado_map_category/-key nur setzen, wenn die",
+        "Erkennung das falsche Feld findet. zeitzone: IANA-Name (z. B. Europe/Berlin) – leer = aus",
+        "dem Nitrado-Serverstandort erkannt."
+    ],
+    "nitrado_map_category":                "",
+    "nitrado_map_key":                     "",
+    "zeitzone":                            "",
 
     "guild_ids": [111111111111111111],
 
@@ -4107,6 +4126,9 @@ _CONN_SERVER_FIELDS = (
     "zones", "auto_restart_schedule",
     "nitrado_ban_category", "nitrado_ban_key",
     "nitrado_whitelist_category", "nitrado_whitelist_key",
+    "nitrado_whitelist_schalter_category", "nitrado_whitelist_schalter_key",
+    "nitrado_prioritylist_category", "nitrado_prioritylist_key",
+    "nitrado_map_category", "nitrado_map_key", "zeitzone",
 )
 
 
@@ -4426,6 +4448,9 @@ class ServerConnection:
         # der Bot auf SEINEM Server das falsche Einstellungsfeld.
         "nitrado_ban_category", "nitrado_ban_key",
         "nitrado_whitelist_category", "nitrado_whitelist_key",
+        "nitrado_whitelist_schalter_category", "nitrado_whitelist_schalter_key",
+        "nitrado_prioritylist_category", "nitrado_prioritylist_key",
+        "nitrado_map_category", "nitrado_map_key", "zeitzone", "standort_zeitzone",
         # Subcommand-Permissions (Rolle/Person -> erlaubte Befehle) sind
         # ebenfalls strikt serverspezifisch: ein Rueckfall auf cfg.config
         # wuerde einem Kunden ohne eigene Eintraege die Freigaben eines
@@ -5615,6 +5640,18 @@ _BEFEHL_BESCHREIBUNG_EN = {
         "🗑️ Remove players from the whitelist (multiple via comma/line)",
     "📋 Zeigt die aktuellen Spieler auf der Whitelist (Admin)":
         "📋 Shows the current players on the whitelist (admin)",
+    "🟢 Whitelist einschalten (nur Namen auf der Liste dürfen beitreten)":
+        "🟢 Turn the whitelist on (only listed names may join)",
+    "⚪ Whitelist ausschalten (die Namensliste bleibt erhalten)":
+        "⚪ Turn the whitelist off (the name list is kept)",
+    "⭐ Prioritätsliste in den Nitrado-Servereinstellungen verwalten (Admin)":
+        "⭐ Manage the priority list in the Nitrado server settings (admin)",
+    "⭐ Spieler zur Prioritätsliste hinzufügen (mehrere per Komma/Zeile)":
+        "⭐ Add players to the priority list (multiple via comma/line)",
+    "🗑️ Spieler von der Prioritätsliste entfernen (mehrere per Komma/Zeile)":
+        "🗑️ Remove players from the priority list (multiple via comma/line)",
+    "📋 Zeigt die Spieler auf der Prioritätsliste (Admin)":
+        "📋 Shows the players on the priority list (admin)",
     "📨 Panels/Embeds senden (Admin)": "📨 Send panels/embeds (admin)",
     "✅ Whitelist-Panel senden": "✅ Send whitelist panel",
     "📩 Whitelist-Anfrage-Panel in einen Channel senden (Admin)":
@@ -7679,12 +7716,181 @@ class DayZBot(discord.Client):
                 except Exception as ex:  # noqa: BLE001
                     log.error(f"[AUTO-AUFGABEN] Countdown-Versand fehlgeschlagen: {ex}")
 
+    async def _karten_task_countdown(self, conn: ServerConnection, task: Dict, jetzt: float):
+        """Ankündigung 60/30/15/10/5/3 Minuten vor einem Kartenwechsel – in den
+        eigenen Ankündigungs-Channel der Aufgabe (sonst deren Melde-Channel)."""
+        if task.get("ankuendigung", True) is False:
+            return
+        ch_id = task.get("ankuendigung_channel_id") or (
+            None if task.get("channel_ignore") else task.get("channel_id"))
+        steps = task.get("steps") or []
+        nxt = float(task.get("next_execution", 0))
+        if not ch_id or not steps or nxt <= 0:
+            return
+        ziel = steps[int(task.get("step_index", 0)) % len(steps)]["map"]
+        aktuell = _canonical_map_name(str(conn.get("map_name") or ""))
+        if aktuell == ziel:
+            return                              # gleiche Karte → es gibt keinen Neustart
+        sid, tid, remaining = conn.service_id, int(task.get("id", 0)), nxt - jetzt
+        for mins in (60, 30, 15, 10, 5, 3):
+            key = (sid, tid, int(nxt), mins)
+            if (mins * 60 - 45) < remaining <= mins * 60 and key not in self._task_restart_announced:
+                self._task_restart_announced.add(key)
+                ch = await self._resolve_channel(int(ch_id))
+                if ch is None:
+                    continue
+                sprache = _feed_sprache(conn)
+                dauer = _restart_dauer_text(mins, sprache)
+                alt = _karten_anzeige(aktuell) if aktuell else "?"
+                e = discord.Embed(
+                    title=_tx(sprache, f"🗺️ Noch {dauer} bis zum Kartenwechsel!",
+                              f"🗺️ {dauer} until the map change!"),
+                    description=_tx(
+                        sprache,
+                        f"Um <t:{int(nxt)}:t> Uhr wechselt der Server von **{alt}** zu "
+                        f"**{_karten_anzeige(ziel)}** (mit Neustart) – bitte sichere Position und Loot.",
+                        f"At <t:{int(nxt)}:t> the server switches from **{alt}** to "
+                        f"**{_karten_anzeige(ziel)}** (with a restart) – please secure your "
+                        f"position and loot."),
+                    color=0xE74C3C if mins <= 5 else (0xE67E22 if mins <= 15 else 0xF1C40F))
+                try:
+                    await ch.send(embed=e)
+                except Exception as ex:  # noqa: BLE001
+                    log.error(f"[AUTO-AUFGABEN] Kartenwechsel-Ankündigung fehlgeschlagen: {ex}")
+
+    async def _karten_hinweis_an_owner(self, conn: ServerConnection, alt: Optional[str], neu: str):
+        """Erinnerung an den Besitzer des Servers (DM, bestmöglich): Zonen, Shop-Orte und
+        Teleport-Ziele gehören zu EINER Karte und passen nach dem Wechsel nicht mehr."""
+        uid = str(conn.data.get("owner_discord_id") or "").strip()
+        if not uid.isdigit():
+            return
+        zonen = conn.get("zones")
+        anzahl = len(zonen) if isinstance(zonen, (list, dict)) else 0
+        e = discord.Embed(
+            title=_ft(conn, f"🗺️ Kartenwechsel: {_karten_anzeige(neu)}",
+                      f"🗺️ Map change: {_karten_anzeige(neu)}"),
+            description=_ft(
+                conn,
+                f"**{conn.name}** läuft jetzt auf **{_karten_anzeige(neu)}**"
+                + (f" (vorher {_karten_anzeige(alt)})" if alt else "") + ".\n\n"
+                "⚠️ **Bitte prüfen:** Zonen, Shop-Orte und Teleport-Ziele gelten für genau eine "
+                "Karte. Ihre Koordinaten passen auf der neuen Karte nicht mehr – der Bot ändert "
+                "sie nicht automatisch."
+                + (f"\nAktuell eingetragene Zonen: **{anzahl}**." if anzahl else ""),
+                f"**{conn.name}** now runs on **{_karten_anzeige(neu)}**"
+                + (f" (before: {_karten_anzeige(alt)})" if alt else "") + ".\n\n"
+                "⚠️ **Please check:** zones, shop locations and teleport targets belong to exactly "
+                "one map. Their coordinates no longer fit the new map – the bot does not change "
+                "them automatically."
+                + (f"\nZones currently set up: **{anzahl}**." if anzahl else "")),
+            color=0xE67E22)
+        try:
+            user = await self.fetch_user(int(uid))
+            await user.send(embed=e)
+        except Exception as ex:  # noqa: BLE001 - DMs können gesperrt sein
+            log.warning(f"[KARTENWECHSEL] Hinweis an Besitzer nicht zustellbar: {ex}")
+
+    async def _karten_rotation_ausfuehren(
+            self, conn: ServerConnection,
+            task: Dict) -> Tuple[bool, str, Optional[discord.Embed]]:
+        """Ein fälliger Kartenwechsel. Setzt step_index/next_execution SELBST (die
+        allgemeine Fortschreibung der Schleife überspringt diesen Typ) – bei
+        einem Fehler wird in 5 Minuten erneut versucht, nach 6 Fehlversuchen
+        wird der Schritt übersprungen."""
+        jetzt = time.time()
+        steps = task.get("steps") or []
+        try:
+            if not steps:
+                task["next_execution"] = jetzt + 3600
+                return False, _ft(conn, "Keine Schritte eingetragen.", "No steps configured."), None
+            n = len(steps)
+            idx, ende = _rotation_aufholen(steps, int(task.get("step_index", 0)),
+                                           float(task.get("next_execution", jetzt)), jetzt)
+            ziel = steps[idx]["map"]
+            alt = _canonical_map_name(str(conn.get("map_name") or ""))
+            code, info = await _karte_in_nitrado_setzen(conn, ziel)
+
+            def _weiter():
+                task["step_index"] = (idx + 1) % n
+                task["next_execution"] = ende
+                task["fehlversuche"] = 0
+
+            if code not in ("ok", "unveraendert"):
+                versuche = int(task.get("fehlversuche", 0)) + 1
+                texte = {
+                    "api": _ft(conn, f"Nitrado nicht erreichbar: {info}", f"Nitrado unreachable: {info}"),
+                    "kein_feld": _ft(conn, "Karten-Feld in den Nitrado-Einstellungen nicht gefunden – "
+                                           "nitrado_map_category/-key setzen. " + info,
+                                     "Map field not found in the Nitrado settings – set "
+                                     "nitrado_map_category/-key. " + info),
+                    "format": _ft(conn, f"Unbekanntes Format des Karten-Felds ({info}) – nichts geändert.",
+                                  f"Unknown format of the map field ({info}) – nothing changed."),
+                    "schreibfehler": _ft(conn, f"Karte konnte nicht gesetzt werden: {info}",
+                                         f"Could not set the map: {info}"),
+                    "pruefung": _ft(conn, f"Nitrado hat die Karte nicht übernommen ({info}).",
+                                    f"Nitrado did not accept the map ({info})."),
+                }
+                meldung = texte.get(code, code)
+                if versuche >= _ROTATION_MAX_VERSUCHE:
+                    _weiter()
+                    meldung += _ft(conn, f" – nach {versuche} Versuchen übersprungen.",
+                                   f" – skipped after {versuche} attempts.")
+                else:
+                    task["fehlversuche"] = versuche
+                    task["next_execution"] = jetzt + _ROTATION_RETRY_SEKUNDEN
+                return False, meldung, None
+
+            neustart, rmsg = None, ""
+            if code == "ok":
+                try:
+                    neustart, rmsg = await conn.api.restart()
+                    if neustart:
+                        conn.neustart_markieren()
+                except Exception as ex:  # noqa: BLE001
+                    neustart, rmsg = False, str(ex)
+                _karte_nachziehen(conn, ziel)
+                _KARTE_NITRADO_GEPRUEFT[conn.service_id] = time.time()
+            _weiter()
+            task["letzter_wechsel"] = jetzt
+            task["letzte_karte"] = ziel
+            naechste = steps[(idx + 1) % n]["map"]
+            e = discord.Embed(
+                title=_ft(conn, f"🗺️ Kartenwechsel: {_karten_anzeige(ziel)}",
+                          f"🗺️ Map change: {_karten_anzeige(ziel)}"),
+                description=str(task.get("note") or "") or None,
+                color=0x2ECC71, timestamp=datetime.now(timezone.utc))
+            if code == "unveraendert":
+                e.add_field(name=_ft(conn, "Ergebnis", "Result"), value=_ft(
+                    conn, "Der Server läuft bereits auf dieser Karte – kein Neustart nötig.",
+                    "The server already runs this map – no restart needed."), inline=False)
+            else:
+                e.add_field(name=_ft(conn, "Ergebnis", "Result"), value=(
+                    _ft(conn, "✅ Karte gesetzt, Server wird neu gestartet.",
+                        "✅ Map set, the server is restarting.") if neustart else
+                    _ft(conn, f"⚠️ Karte gesetzt, aber der Neustart schlug fehl ({rmsg}) – "
+                              "gilt ab dem nächsten Neustart.",
+                        f"⚠️ Map set, but the restart failed ({rmsg}) – "
+                        "takes effect at the next restart.")), inline=False)
+            if n > 1:
+                e.add_field(name=_ft(conn, "Nächster Wechsel", "Next change"), value=(
+                    f"<t:{int(ende)}:F> → **{_karten_anzeige(naechste)}**"), inline=False)
+            log.info(f"[KARTENWECHSEL] {conn.name}: {alt} → {ziel} ({code})")
+            if code == "ok":
+                asyncio.ensure_future(self._karten_hinweis_an_owner(conn, alt, ziel))
+            return True, _ft(conn, f"Karte {_karten_anzeige(ziel)}", f"Map {_karten_anzeige(ziel)}"), e
+        except Exception as ex:  # noqa: BLE001 - nie die ganze Aufgaben-Runde abbrechen
+            log.error(f"[KARTENWECHSEL] {conn.name}: {ex}")
+            task["next_execution"] = jetzt + _ROTATION_RETRY_SEKUNDEN
+            return False, str(ex), None
+
     async def _scheduled_tasks_conn(self, conn: ServerConnection):
         jetzt = time.time()
         alle = _scheduled_tasks(conn)
         for task in alle:
             if isinstance(task, dict) and task.get("task") == "restart_server":
                 await self._restart_task_countdown(conn, task, jetzt)
+            elif isinstance(task, dict) and task.get("task") == "map_rotation":
+                await self._karten_task_countdown(conn, task, jetzt)
         faellig = [t for t in alle
                   if isinstance(t, dict) and float(t.get("next_execution", 0)) <= jetzt]
         if not faellig:
@@ -7729,9 +7935,10 @@ class DayZBot(discord.Client):
                         await ch.send(embed=e)
                     except Exception as ex:  # noqa: BLE001
                         log.error(f"[AUTO-AUFGABEN] Channel-Versand fehlgeschlagen: {ex}")
-            task["next_execution"] = _scheduled_task_vorwaerts(
-                float(task.get("next_execution", jetzt)),
-                int(task.get("interval_seconds", 60)), jetzt)
+            if task.get("task") != "map_rotation":      # Kartenwechsel setzt den nächsten Schritt selbst
+                task["next_execution"] = _scheduled_task_vorwaerts(
+                    float(task.get("next_execution", jetzt)),
+                    int(task.get("interval_seconds", 60)), jetzt)
         _scheduled_tasks_save(conn)
 
     async def _scheduled_task_ausfuehren(
@@ -7753,6 +7960,8 @@ class DayZBot(discord.Client):
                 return ok_, msg, None
             except Exception as e:  # noqa: BLE001
                 return False, str(e), None
+        if art == "map_rotation":
+            return await self._karten_rotation_ausfuehren(conn, task)
         if art == "online_list":
             jetzt = time.time()
             # A2S_PLAYER ABSICHTLICH NICHT genutzt: DayZ liefert darueber auf
@@ -9198,6 +9407,11 @@ _SUBCMD_DEFS: Tuple[Tuple[str, str, str, str, str], ...] = (
     ("whitelist_add", "Bans & Whitelist", "Bans & Whitelist", "/whitelist add – Fügt zur Whitelist hinzu", "/whitelist add – Adds to the whitelist"),
     ("whitelist_remove", "Bans & Whitelist", "Bans & Whitelist", "/whitelist remove – Entfernt von der Whitelist", "/whitelist remove – Removes from the whitelist"),
     ("whitelist_show", "Bans & Whitelist", "Bans & Whitelist", "/whitelist show – Zeigt die Whitelist", "/whitelist show – Shows the whitelist"),
+    ("whitelist_enable", "Bans & Whitelist", "Bans & Whitelist", "/whitelist enable – Schaltet die Whitelist ein", "/whitelist enable – Turns the whitelist on"),
+    ("whitelist_disable", "Bans & Whitelist", "Bans & Whitelist", "/whitelist disable – Schaltet die Whitelist aus", "/whitelist disable – Turns the whitelist off"),
+    ("prioritylist_add", "Bans & Whitelist", "Bans & Whitelist", "/prioritylist add – Fügt zur Prioritätsliste hinzu", "/prioritylist add – Adds to the priority list"),
+    ("prioritylist_remove", "Bans & Whitelist", "Bans & Whitelist", "/prioritylist remove – Entfernt von der Prioritätsliste", "/prioritylist remove – Removes from the priority list"),
+    ("prioritylist_show", "Bans & Whitelist", "Bans & Whitelist", "/prioritylist show – Zeigt die Prioritätsliste", "/prioritylist show – Shows the priority list"),
     ("whitelist_approve", "Bans & Whitelist", "Bans & Whitelist", "Whitelist-Anfrage annehmen (Panel-Button)", "Approve whitelist request (panel button)"),
     ("whitelist_reject", "Bans & Whitelist", "Bans & Whitelist", "Whitelist-Anfrage ablehnen (Panel-Button)", "Reject whitelist request (panel button)"),
     ("send_whitelist_panel", "Bans & Whitelist", "Bans & Whitelist", "/send whitelist panel – Sendet das Whitelist-Panel", "/send whitelist panel – Sends the whitelist panel"),
@@ -10385,6 +10599,8 @@ SCHEDULED_TASK_TYPES: Dict[str, Dict[str, Any]] = {
     "restart_server": {"label": "Server neu starten", "label_en": "Restart server"},
     "online_list": {"label": "Online-Liste posten", "label_en": "Post online list",
                     "channel_pflicht": True, "online_liste_optionen": True},
+    "map_rotation": {"label": "Kartenwechsel (Rotation)", "label_en": "Map change (rotation)",
+                     "kartenwechsel": True},
     "base_damage_on":       {"label": "Base Damage anschalten", "label_en": "Turn base damage on",
                              "schaden": ("disableBaseDamage", False)},
     "base_damage_off":      {"label": "Base Damage ausschalten", "label_en": "Turn base damage off",
@@ -10722,6 +10938,245 @@ def _scheduled_task_vorwaerts(next_execution: float, interval_seconds: int,
             # Kein Fortschritt (Gleitkomma-Aufloesung erschoepft) – Notausstieg.
             return jetzt + schritt
     return next_execution
+
+
+# ══════════════════════════════════════════════════════════════
+#  Auto-Aufgabe "Kartenwechsel" (map_rotation)
+#  Mehrere Schritte (Karte + Dauer in Sekunden). Der Bot setzt die
+#  Karte in den Nitrado-Einstellungen, startet den Server neu und
+#  wechselt nach Ablauf der Dauer zur nächsten Karte – nach dem
+#  letzten Schritt wieder zur ersten.
+# ══════════════════════════════════════════════════════════════
+_KARTEN_ANZEIGE: Dict[str, str] = {"ChernarusPlus": "Chernarus", "Livonia": "Livonia",
+                                   "Sakhal": "Sakhal", "Nasdara": "Nasdara"}
+
+
+def _karten_anzeige(karte: Optional[str]) -> str:
+    return _KARTEN_ANZEIGE.get(str(karte or ""), str(karte or "?"))
+
+
+_KARTEN_AUSWAHL: Tuple[str, ...] = ("ChernarusPlus", "Livonia", "Sakhal", "Nasdara")
+_KARTE_BEVORZUGTER_KEY: Dict[str, str] = {
+    "ChernarusPlus": "chernarusplus", "Livonia": "enoch", "Sakhal": "sakhal", "Nasdara": "nasdara"}
+_ROTATION_MAX_SCHRITTE = 20
+_ROTATION_MIN_DAUER = 600                 # 10 Minuten – verhindert Neustart-Serien
+_ROTATION_MAX_DAUER = 5 * 365 * 86400     # 5 Jahre
+_ROTATION_RETRY_SEKUNDEN = 300
+_ROTATION_MAX_VERSUCHE = 6
+
+
+def _rotation_schritte_pruefen(roh: Any) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+    """Prüft die Schrittliste aus dem Formular → (Liste, Fehler)."""
+    if not isinstance(roh, list) or not roh:
+        return None, "Mindestens ein Schritt (Karte + Dauer) ist nötig."
+    if len(roh) > _ROTATION_MAX_SCHRITTE:
+        return None, f"Höchstens {_ROTATION_MAX_SCHRITTE} Schritte erlaubt."
+    out: List[Dict[str, Any]] = []
+    for i, s in enumerate(roh, 1):
+        if not isinstance(s, dict):
+            return None, f"Schritt {i}: ungültig."
+        karte = _canonical_map_name(str(s.get("map") or ""))
+        if karte not in _KARTEN_AUSWAHL:
+            return None, f"Schritt {i}: unbekannte Karte."
+        try:
+            dauer = int(s.get("dauer"))
+        except (TypeError, ValueError):
+            return None, f"Schritt {i}: Dauer fehlt oder ist keine Zahl."
+        if dauer < _ROTATION_MIN_DAUER:
+            return None, f"Schritt {i}: Dauer mindestens {_ROTATION_MIN_DAUER} Sekunden (10 Minuten)."
+        if dauer > _ROTATION_MAX_DAUER:
+            return None, f"Schritt {i}: Dauer höchstens 5 Jahre."
+        out.append({"map": karte, "dauer": dauer})
+    return out, None
+
+
+def _rotation_aufholen(steps: List[Dict[str, Any]], idx: int, start: float,
+                       jetzt: float) -> Tuple[int, float]:
+    """Welcher Schritt gilt JETZT? ``idx`` begann planmäßig bei ``start``. War der
+    Bot länger aus, werden verpasste Schritte übersprungen, statt sie alle
+    nachzuholen. Gibt (Schritt, Ende dieses Schritts) zurück."""
+    n = len(steps)
+    idx %= n
+    if not math.isfinite(start):
+        start = jetzt
+    ende = start + steps[idx]["dauer"]
+    if ende <= jetzt:
+        gesamt = sum(s["dauer"] for s in steps)
+        if gesamt > 0:
+            ganze = int((jetzt - ende) // gesamt)
+            ende += ganze * gesamt
+        for _ in range(n + 1):
+            if ende > jetzt:
+                break
+            idx = (idx + 1) % n
+            ende += steps[idx]["dauer"]
+        else:
+            ende = jetzt + steps[idx]["dauer"]
+    return idx, ende
+
+
+def _karte_nitrado_feld(conn: ServerConnection, settings: Dict) -> Optional[Tuple[str, str, str]]:
+    """Das Karten-/Mission-Feld in den Nitrado-Settings → (category, key, wert).
+    Config-Override (nitrado_map_category/-key), sonst Auto-Erkennung wie
+    NitradoAPI.extract_map (mission/map/current_map/mapname mit bekannter Karte)."""
+    ov_cat = str(conn.get("nitrado_map_category") or "").strip()
+    ov_key = str(conn.get("nitrado_map_key") or "").strip()
+    if ov_cat and ov_key:
+        sub = settings.get(ov_cat)
+        val = sub.get(ov_key) if isinstance(sub, dict) else None
+        return ov_cat, ov_key, str(val if val is not None else "")
+    for category, keys in settings.items():
+        if not isinstance(keys, dict):
+            continue
+        for key in ("mission", "map", "current_map", "mapname"):
+            if key in keys and _canonical_map_name(str(keys.get(key) or "")):
+                return str(category), key, str(keys.get(key))
+    return None
+
+
+def _karte_wert_schreiben(aktuell: str, karte: str) -> Optional[str]:
+    """Wert für das Karten-Feld im Stil des bisherigen Werts, oder None, wenn
+    das Format nicht erkannt wird (dann wird NICHT geschrieben)."""
+    t = str(aktuell or "").strip()
+    low = t.lower()
+    if low.startswith("dayzoffline."):
+        return t[:len("dayzoffline.")] + MISSION_FOLDERS[_KARTE_BEVORZUGTER_KEY[karte]].split(".", 1)[1]
+    if _canonical_map_name(low) and low in _CANONICAL_MAPS:
+        wert = _KARTE_BEVORZUGTER_KEY[karte]
+        return wert.capitalize() if t[:1].isupper() else wert
+    return None
+
+
+async def _karte_in_nitrado_setzen(conn: ServerConnection, karte: str) -> Tuple[str, str]:
+    """Setzt die Karte in den Nitrado-Einstellungen und liest zur Kontrolle zurück.
+    Gibt (code, info) zurück: ok | unveraendert | api | kein_feld | format | schreibfehler | pruefung."""
+    if conn.api is None:
+        return "api", "Keine Nitrado-Verbindung."
+    settings = await conn.api.get_settings()
+    if settings is None:
+        return "api", "Nitrado-Einstellungen konnten nicht gelesen werden."
+    feld = _karte_nitrado_feld(conn, settings)
+    if feld is None:
+        kand = _schalter_kandidaten(settings, "mission") + _schalter_kandidaten(settings, "map")
+        return "kein_feld", "; ".join(kand[:6])
+    category, key, aktuell = feld
+    if _canonical_map_name(aktuell) == karte:
+        return "unveraendert", f"{category}.{key}"
+    neu = _karte_wert_schreiben(aktuell, karte)
+    if neu is None:
+        return "format", f"{category}.{key} = {aktuell!r}"
+    ok_, msg = await conn.api.set_setting(category, key, neu)
+    if not ok_:
+        return "schreibfehler", str(msg)
+    kontrolle = await conn.api.get_settings()
+    sub = (kontrolle or {}).get(category)
+    gelesen = str(sub.get(key)) if isinstance(sub, dict) and key in sub else ""
+    if _canonical_map_name(gelesen) != karte:
+        return "pruefung", f"{category}.{key} = {gelesen!r}"
+    return "ok", f"{category}.{key} = {neu}"
+
+
+# Nitrado-Standort → Zeitzone (Teilwörter ab 4 Zeichen, Kürzel nur als ganzes Wort)
+_STANDORT_ZEITZONEN: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...]], ...] = (
+    ("Europe/London", ("london", "united kingdom", "england", "scotland", "manchester"), ("uk", "gb")),
+    ("Europe/Paris", ("paris", "france", "frankreich"), ("fr",)),
+    ("Europe/Amsterdam", ("amsterdam", "netherlands", "niederlande"), ("nl",)),
+    ("Europe/Warsaw", ("warsaw", "warschau", "poland", "polen"), ("pl",)),
+    ("Europe/Helsinki", ("helsinki", "finland", "finnland"), ("fi",)),
+    ("Europe/Stockholm", ("stockholm", "sweden", "schweden"), ("se",)),
+    ("Europe/Moscow", ("moscow", "moskau", "russia"), ("ru",)),
+    ("America/Los_Angeles", ("los angeles", "san francisco", "seattle", "california", "portland"), ()),
+    ("America/Chicago", ("chicago", "dallas", "texas", "houston"), ()),
+    ("America/Denver", ("denver", "salt lake"), ()),
+    ("America/New_York", ("new york", "ashburn", "virginia", "miami", "atlanta", "washington",
+                          "toronto", "united states", "usa"), ("us",)),
+    ("Australia/Sydney", ("sydney", "melbourne", "australia", "australien"), ("au",)),
+    ("Asia/Singapore", ("singapore", "singapur"), ("sg",)),
+    ("Asia/Tokyo", ("tokyo", "japan"), ("jp",)),
+    ("America/Sao_Paulo", ("sao paulo", "são paulo", "brazil", "brasilien"), ("br",)),
+    ("Europe/Berlin", ("frankfurt", "germany", "deutschland", "nuremberg", "nürnberg", "falkenstein",
+                       "berlin", "munich", "münchen", "austria", "vienna", "zurich", "switzerland",
+                       "madrid", "spain", "rome", "italy"), ("de", "at", "ch", "it", "es")),
+)
+ZEITZONEN_AUSWAHL: Tuple[str, ...] = (
+    "Europe/Berlin", "Europe/London", "Europe/Paris", "Europe/Warsaw", "Europe/Moscow",
+    "America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles",
+    "America/Sao_Paulo", "Asia/Tokyo", "Asia/Singapore", "Australia/Sydney", "UTC")
+
+
+def _zeitzone_gueltig(name: Any) -> Optional[str]:
+    try:
+        n = str(name or "").strip()
+        if n and ZoneInfo(n):
+            return n
+    except Exception:  # noqa: BLE001 - unbekannter Name / fehlende tz-Datenbank
+        pass
+    return None
+
+
+def _zeitzone_aus_standort(text: Any) -> Optional[str]:
+    """Nitrado-Standorttext (z. B. 'Frankfurt', 'US-East', 'DE') → IANA-Zeitzone oder None."""
+    low = str(text or "").strip().lower()
+    if not low:
+        return None
+    woerter = set(re.findall(r"[a-zäöüß]+", low))
+    for zone, namen, kuerzel in _STANDORT_ZEITZONEN:
+        if any(n in low for n in namen) or any(k in woerter for k in kuerzel):
+            return zone
+    return None
+
+
+def _standort_text(info: Any) -> str:
+    """Alle Standort-Angaben aus den Nitrado-Gameserver-Infos zu einem Text."""
+    if not isinstance(info, dict):
+        return ""
+    teile: List[str] = []
+    for k, v in info.items():
+        kl = str(k).lower()
+        if "location" in kl or kl in ("datacenter", "country", "region"):
+            if isinstance(v, str):
+                teile.append(v)
+            elif isinstance(v, dict):
+                teile += [x for x in v.values() if isinstance(x, str)]
+    return " ".join(teile)
+
+
+async def _server_zeitzone(conn: ServerConnection) -> Tuple[str, str]:
+    """Zeitzone des Servers → (IANA-Name, Quelle: einstellung | standort | standard).
+    Reihenfolge: Server-Einstellung ``zeitzone`` → aus dem Nitrado-Standort erkannt
+    (einmal gespeichert) → Europe/Berlin."""
+    eigene = _zeitzone_gueltig(conn.get("zeitzone"))
+    if eigene:
+        return eigene, "einstellung"
+    gespeichert = _zeitzone_gueltig(conn.get("standort_zeitzone"))
+    if gespeichert:
+        return gespeichert, "standort"
+    if conn.api is not None:
+        try:
+            info = await conn.api.get_info()
+        except Exception:  # noqa: BLE001 - reines Beiwerk
+            info = None
+        erkannt = _zeitzone_gueltig(_zeitzone_aus_standort(_standort_text(info)))
+        if erkannt:
+            _conn_store(conn, "standort_zeitzone", erkannt)
+            return erkannt, "standort"
+    return "Europe/Berlin", "standard"
+
+
+def _start_lokal_zu_epoch(text: Any, zone: str) -> Optional[float]:
+    """'2026-12-20T20:00' als Uhrzeit in ``zone`` → Unix-Zeit (None bei ungültigem Text)."""
+    try:
+        roh = datetime.strptime(str(text or "").strip()[:16], "%Y-%m-%dT%H:%M")
+        return roh.replace(tzinfo=ZoneInfo(zone)).timestamp()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _epoch_zu_lokal(epoch: Any, zone: str) -> str:
+    try:
+        return datetime.fromtimestamp(float(epoch), ZoneInfo(zone)).strftime("%Y-%m-%dT%H:%M")
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 # ══════════════════════════════════════════════════════════════
@@ -12585,6 +13040,123 @@ async def _write_whitelist(conn: ServerConnection, names: List[str],
     return await conn.api.set_setting(category, key, "\r\n".join(names))
 
 
+# ── Whitelist-SCHALTER und Prioritätsliste (Nitrado-Servereinstellungen) ──
+# Der interne Name beider Felder ist je Spiel/Plattform verschieden und nicht
+# dokumentiert: erst Config-Override, dann Auto-Erkennung, KEIN geratener
+# Rückfall-Key (ein falsch geratener Key würde ein fremdes Feld überschreiben).
+_BOOL_AN  = ("true", "1", "on", "yes", "an", "ein")
+_BOOL_AUS = ("false", "0", "off", "no", "aus")
+
+
+def _bool_wert(raw) -> Optional[bool]:
+    """True/False, wenn der Wert wie ein Schalter aussieht, sonst None."""
+    if isinstance(raw, bool):
+        return raw
+    t = str(raw if raw is not None else "").strip().lower()
+    if t in _BOOL_AN:
+        return True
+    if t in _BOOL_AUS:
+        return False
+    return None
+
+
+def _bool_wert_schreiben(aktuell, an: bool) -> str:
+    """Schreibt den Schalterwert im Stil des bisherigen Werts (true/1/on/yes)."""
+    t = str(aktuell if aktuell is not None else "").strip()
+    low = t.lower()
+    paare = {"1": ("1", "0"), "0": ("1", "0"), "on": ("on", "off"), "off": ("on", "off"),
+             "yes": ("yes", "no"), "no": ("yes", "no")}
+    if low in paare:
+        wert = paare[low][0 if an else 1]
+    else:
+        wert = "true" if an else "false"
+    if t[:1].isupper():
+        wert = wert.capitalize()
+    return wert
+
+
+def _find_whitelist_schalter(conn: ServerConnection, settings: Dict) -> Optional[Tuple[str, str, str]]:
+    """Whitelist-Ein/Aus-Schalter in den Nitrado-Settings → (category, key, wert) oder None.
+    Config-Override (nitrado_whitelist_schalter_category/-key) → Auto-Erkennung
+    (Key enthält 'whitelist', Wert ist true/false/0/1/on/off)."""
+    ov_cat = str(conn.get("nitrado_whitelist_schalter_category") or "").strip()
+    ov_key = str(conn.get("nitrado_whitelist_schalter_key") or "").strip()
+    if ov_cat and ov_key:
+        sub = settings.get(ov_cat)
+        val = sub.get(ov_key) if isinstance(sub, dict) else None
+        return ov_cat, ov_key, str(val if val is not None else "")
+    treffer: List[Tuple[int, str, str, str]] = []
+    for category, keys in settings.items():
+        if not isinstance(keys, dict):
+            continue
+        for key, val in keys.items():
+            kl = str(key).lower()
+            if "whitelist" not in kl and "white_list" not in kl:
+                continue
+            if _bool_wert(val) is None:
+                continue
+            rang = 0 if any(w in kl for w in ("enable", "use", "active", "aktiv", "on")) else 1
+            treffer.append((rang, str(category), str(key), str(val)))
+    if not treffer:
+        return None
+    treffer.sort(key=lambda t: (t[0], t[1], t[2]))
+    _r, cat, key, val = treffer[0]
+    return cat, key, val
+
+
+def _schalter_kandidaten(settings: Dict, stichwort: str) -> List[str]:
+    """Alle Settings, deren Key das Stichwort enthält – für die Fehlermeldung,
+    damit Brigarde den richtigen Key in die Config eintragen kann."""
+    out: List[str] = []
+    for category, keys in settings.items():
+        if not isinstance(keys, dict):
+            continue
+        for key, val in keys.items():
+            if stichwort in str(key).lower():
+                out.append(f"{category}.{key} = {str(val)[:20]!r}")
+    return out[:10]
+
+
+def _find_prioritylist_setting(conn: ServerConnection, settings: Dict) -> Optional[Tuple[str, str, str]]:
+    """Feld 'Priorisierte Spieler' → (category, key, wert) oder None.
+    Config-Override (nitrado_prioritylist_category/-key) → Auto-Erkennung
+    (Key enthält 'priorit', Wert ist kein true/false)."""
+    ov_cat = str(conn.get("nitrado_prioritylist_category") or "").strip()
+    ov_key = str(conn.get("nitrado_prioritylist_key") or "").strip()
+    if ov_cat and ov_key:
+        sub = settings.get(ov_cat)
+        val = sub.get(ov_key) if isinstance(sub, dict) else None
+        return ov_cat, ov_key, str(val if val is not None else "")
+    for category, keys in settings.items():
+        if not isinstance(keys, dict):
+            continue
+        for key, val in keys.items():
+            if "priorit" in str(key).lower() and _bool_wert(val) is None:
+                return str(category), str(key), str(val or "")
+    return None
+
+
+async def _read_prioritylist(conn: ServerConnection) -> Tuple[List[str], str, str]:
+    """Liest die Prioritätsliste. Wirft RuntimeError bei API-Fehler oder wenn das
+    Feld nicht gefunden wird – Aufrufer dürfen dann NICHT schreiben."""
+    settings = await conn.api.get_settings()
+    if settings is None:
+        raise RuntimeError("Nitrado-API nicht erreichbar (Settings konnten nicht gelesen werden)")
+    gefunden = _find_prioritylist_setting(conn, settings)
+    if gefunden is None:
+        kand = _schalter_kandidaten(settings, "priorit")
+        raise RuntimeError(
+            "Feld für priorisierte Spieler nicht gefunden – nitrado_prioritylist_category/-key "
+            "in der Server-Config setzen." + (" Ähnliche Felder: " + "; ".join(kand) if kand else ""))
+    category, key, raw = gefunden
+    return [l.strip() for l in raw.splitlines() if l.strip()], category, key
+
+
+async def _write_prioritylist(conn: ServerConnection, names: List[str],
+                              category: str, key: str) -> Tuple[bool, str]:
+    return await conn.api.set_setting(category, key, "\r\n".join(names))
+
+
 # ══════════════════════════════════════════════════════════════
 #  /whitelist add|remove|show – Whitelist verwalten (Admin)
 # ══════════════════════════════════════════════════════════════
@@ -12753,7 +13325,224 @@ async def whitelist_show(interaction: discord.Interaction, server: Optional[str]
     await interaction.followup.send(embed=embed, ephemeral=True)
 
 
+async def _whitelist_schalten(interaction: discord.Interaction, server: Optional[str], an: bool):
+    """Gemeinsamer Ablauf für /whitelist enable und /whitelist disable."""
+    if not _subcmd_allowed(interaction, "whitelist_enable" if an else "whitelist_disable"):
+        return await _deny_subcmd(interaction)
+    conn = await _require_conn(interaction, server=server)
+    if conn is None:
+        return
+    await interaction.response.defer()
+    settings = await conn.api.get_settings()
+    if settings is None:
+        return await interaction.followup.send(_t(
+            interaction, "❌ Nitrado-Einstellungen konnten nicht gelesen werden – nichts geändert.",
+            "❌ Could not read the Nitrado settings – nothing changed."))
+    gefunden = _find_whitelist_schalter(conn, settings)
+    if gefunden is None:
+        kand = _schalter_kandidaten(settings, "whitelist")
+        hinweis = ("\n" + "\n".join(f"• `{k}`" for k in kand)) if kand else ""
+        return await interaction.followup.send(_t(
+            interaction,
+            "❌ Den Whitelist-Schalter habe ich in den Nitrado-Einstellungen nicht gefunden – "
+            "nichts geändert. Trage ihn als `nitrado_whitelist_schalter_category` / "
+            f"`nitrado_whitelist_schalter_key` in der Server-Config ein.{hinweis}",
+            "❌ I could not find the whitelist switch in the Nitrado settings – nothing changed. "
+            "Set it as `nitrado_whitelist_schalter_category` / "
+            f"`nitrado_whitelist_schalter_key` in the server config.{hinweis}"))
+    category, key, aktuell = gefunden
+    if _bool_wert(aktuell) is an:
+        return await interaction.followup.send(_t(
+            interaction,
+            "ℹ️ Die Whitelist ist bereits " + ("eingeschaltet." if an else "ausgeschaltet."),
+            "ℹ️ The whitelist is already " + ("on." if an else "off.")))
+    ok, msg = await conn.api.set_setting(category, key, _bool_wert_schreiben(aktuell, an))
+    if not ok:
+        return await interaction.followup.send(_t(
+            interaction, f"❌ Whitelist konnte nicht umgeschaltet werden – nichts geändert.\n`{msg}`",
+            f"❌ Could not switch the whitelist – nothing changed.\n`{msg}`"))
+    embed = discord.Embed(
+        title=_t(interaction, "🟢 Whitelist eingeschaltet", "🟢 Whitelist turned on") if an
+        else _t(interaction, "⚪ Whitelist ausgeschaltet", "⚪ Whitelist turned off"),
+        color=0x2ECC71 if an else 0x95A5A6)
+    embed.add_field(name=_t(interaction, "Geändert von", "Changed by"),
+                    value=str(interaction.user), inline=True)
+    embed.add_field(name="Nitrado", value=_t(interaction, "✅ In den Servereinstellungen gespeichert",
+                                             "✅ Saved in the server settings"), inline=True)
+    embed.set_footer(text=_t(interaction, "Änderung greift ggf. erst nach einem Server-Neustart.",
+                             "The change may only take effect after a server restart."))
+    await interaction.followup.send(embed=embed)
+
+
+@whitelist_group.command(
+    name="enable",
+    description=app_commands.locale_str("🟢 Whitelist einschalten (nur Namen auf der Liste dürfen beitreten)"))
+@app_commands.describe(server="Welcher Nitrado-Server? (nur nötig, wenn mehrere verbunden sind)")
+async def whitelist_enable(interaction: discord.Interaction, server: Optional[str] = None):
+    await _whitelist_schalten(interaction, server, True)
+
+
+@whitelist_group.command(
+    name="disable",
+    description=app_commands.locale_str("⚪ Whitelist ausschalten (die Namensliste bleibt erhalten)"))
+@app_commands.describe(server="Welcher Nitrado-Server? (nur nötig, wenn mehrere verbunden sind)")
+async def whitelist_disable(interaction: discord.Interaction, server: Optional[str] = None):
+    await _whitelist_schalten(interaction, server, False)
+
+
 bot.tree.add_command(whitelist_group)
+
+
+# ══════════════════════════════════════════════════════════════
+#  /prioritylist add|remove|show – Prioritätsliste (Admin).
+#  Priorisierte Spieler überspringen die Warteschlange, wenn der
+#  Server voll ist (Nitrado: „Priorisierte Spieler“, 1 ID pro Zeile).
+# ══════════════════════════════════════════════════════════════
+prioritylist_group = app_commands.Group(
+    name="prioritylist",
+    description=app_commands.locale_str("⭐ Prioritätsliste in den Nitrado-Servereinstellungen verwalten (Admin)"))
+
+
+@prioritylist_group.command(
+    name="add",
+    description=app_commands.locale_str("⭐ Spieler zur Prioritätsliste hinzufügen (mehrere per Komma/Zeile)"))
+@app_commands.describe(spieler="PlayStation-Name(n) bzw. ID(s) – mehrere per Komma getrennt",
+                       server="Welcher Nitrado-Server? (nur nötig, wenn mehrere verbunden sind)")
+async def prioritylist_add(interaction: discord.Interaction, spieler: str,
+                           server: Optional[str] = None):
+    if not _subcmd_allowed(interaction, "prioritylist_add"):
+        return await _deny_subcmd(interaction)
+    conn = await _require_conn(interaction, server=server)
+    if conn is None:
+        return
+    await interaction.response.defer()
+    names = _split_names(spieler.replace("\n", ","))
+    if not names:
+        return await interaction.followup.send(_t(
+            interaction, "❌ Keinen gültigen Namen angegeben.", "❌ No valid name given."))
+    try:
+        current, category, key = await _read_prioritylist(conn)
+    except Exception as e:
+        return await interaction.followup.send(_t(
+            interaction, f"❌ Prioritätsliste konnte nicht gelesen werden – nichts geändert.\n`{e}`",
+            f"❌ Could not read the priority list – nothing changed.\n`{e}`"))
+    vorhanden = {n.lower() for n in current}
+    added   = [n for n in names if n.lower() not in vorhanden]
+    already = [n for n in names if n.lower() in vorhanden]
+    sv = _t(interaction, "ℹ️ Alle Namen standen bereits auf der Liste",
+            "ℹ️ All names were already on the list")
+    if added:
+        ok, msg = await _write_prioritylist(conn, current + added, category, key)
+        if not ok:
+            return await interaction.followup.send(_t(
+                interaction, f"❌ Prioritätsliste konnte nicht gespeichert werden – nichts geändert.\n`{msg}`",
+                f"❌ Could not save the priority list – nothing changed.\n`{msg}`"))
+        sv = _t(interaction, "✅ In den Servereinstellungen gespeichert", "✅ Saved in the server settings")
+    embed = discord.Embed(title=_t(interaction, "⭐ Prioritätsliste aktualisiert", "⭐ Priority list updated"),
+                          color=0x2ECC71)
+    embed.add_field(name=_t(interaction, "Hinzugefügt", "Added"),
+                    value="\n".join(f"`{n}`" for n in added) or "–", inline=True)
+    if already:
+        embed.add_field(name=_t(interaction, "Bereits auf der Liste", "Already on the list"),
+                        value="\n".join(f"`{n}`" for n in already), inline=True)
+    embed.add_field(name="Nitrado", value=sv, inline=False)
+    embed.set_footer(text=_t(interaction, "Änderung greift ggf. erst nach einem Server-Neustart.",
+                             "The change may only take effect after a server restart."))
+    await interaction.followup.send(embed=embed)
+
+
+@prioritylist_group.command(
+    name="remove",
+    description=app_commands.locale_str("🗑️ Spieler von der Prioritätsliste entfernen (mehrere per Komma/Zeile)"))
+@app_commands.describe(spieler="PlayStation-Name(n) bzw. ID(s) – mehrere per Komma getrennt",
+                       server="Welcher Nitrado-Server? (nur nötig, wenn mehrere verbunden sind)")
+async def prioritylist_remove(interaction: discord.Interaction, spieler: str,
+                              server: Optional[str] = None):
+    if not _subcmd_allowed(interaction, "prioritylist_remove"):
+        return await _deny_subcmd(interaction)
+    conn = await _require_conn(interaction, server=server)
+    if conn is None:
+        return
+    await interaction.response.defer()
+    names = _split_names(spieler.replace("\n", ","))
+    if not names:
+        return await interaction.followup.send(_t(
+            interaction, "❌ Keinen gültigen Namen angegeben.", "❌ No valid name given."))
+    try:
+        current, category, key = await _read_prioritylist(conn)
+    except Exception as e:
+        return await interaction.followup.send(_t(
+            interaction, f"❌ Prioritätsliste konnte nicht gelesen werden – nichts geändert.\n`{e}`",
+            f"❌ Could not read the priority list – nothing changed.\n`{e}`"))
+    gesucht   = {n.lower() for n in names}
+    new_list  = [n for n in current if n.lower() not in gesucht]
+    removed   = [n for n in current if n.lower() in gesucht]
+    not_found = [n for n in names if n.lower() not in {r.lower() for r in removed}]
+    sv = _t(interaction, "ℹ️ Keiner der Namen stand auf der Liste",
+            "ℹ️ None of the names were on the list")
+    if removed:
+        ok, msg = await _write_prioritylist(conn, new_list, category, key)
+        if not ok:
+            return await interaction.followup.send(_t(
+                interaction, f"❌ Prioritätsliste konnte nicht gespeichert werden – nichts geändert.\n`{msg}`",
+                f"❌ Could not save the priority list – nothing changed.\n`{msg}`"))
+        sv = _t(interaction, "✅ In den Servereinstellungen gespeichert", "✅ Saved in the server settings")
+    embed = discord.Embed(title=_t(interaction, "🗑️ Prioritätsliste aktualisiert", "🗑️ Priority list updated"),
+                          color=0xE67E22)
+    embed.add_field(name=_t(interaction, "Entfernt", "Removed"),
+                    value="\n".join(f"`{n}`" for n in removed) or "–", inline=True)
+    if not_found:
+        embed.add_field(name=_t(interaction, "Nicht auf der Liste", "Not on the list"),
+                        value="\n".join(f"`{n}`" for n in not_found), inline=True)
+    embed.add_field(name="Nitrado", value=sv, inline=False)
+    embed.set_footer(text=_t(interaction, "Änderung greift ggf. erst nach einem Server-Neustart.",
+                             "The change may only take effect after a server restart."))
+    await interaction.followup.send(embed=embed)
+
+
+@prioritylist_group.command(
+    name="show",
+    description=app_commands.locale_str("📋 Zeigt die Spieler auf der Prioritätsliste (Admin)"))
+@app_commands.describe(server="Welcher Nitrado-Server? (nur nötig, wenn mehrere verbunden sind)")
+async def prioritylist_show(interaction: discord.Interaction, server: Optional[str] = None):
+    if not _subcmd_allowed(interaction, "prioritylist_show"):
+        return await _deny_subcmd(interaction)
+    conn = await _require_conn(interaction, server=server)
+    if conn is None:
+        return
+    await interaction.response.defer(ephemeral=True)
+    try:
+        names, _category, _key = await _read_prioritylist(conn)
+    except Exception as e:
+        return await interaction.followup.send(_t(
+            interaction, f"❌ Prioritätsliste konnte nicht gelesen werden.\n`{e}`",
+            f"❌ Could not read the priority list.\n`{e}`"), ephemeral=True)
+    if not names:
+        return await interaction.followup.send(_t(
+            interaction, "ℹ️ Die Prioritätsliste ist leer.", "ℹ️ The priority list is empty."),
+            ephemeral=True)
+    embed = discord.Embed(
+        title=_t(interaction, f"⭐ Prioritätsliste – {len(names)} Spieler",
+                 f"⭐ Priority list – {len(names)} player(s)"),
+        color=0xF1C40F)
+    lines = [f"• `{n}`" for n in sorted(names, key=str.lower)]
+    chunks, chunk = [], []
+    for line in lines:
+        if len("\n".join(chunk + [line])) > 1000:
+            chunks.append("\n".join(chunk))
+            chunk = [line]
+        else:
+            chunk.append(line)
+    if chunk:
+        chunks.append("\n".join(chunk))
+    spieler_wort = _t(interaction, "Spieler", "Players")
+    for i, c in enumerate(chunks[:25]):
+        embed.add_field(name=f"{spieler_wort} {i+1}" if len(chunks) > 1 else spieler_wort,
+                        value=c, inline=False)
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+bot.tree.add_command(prioritylist_group)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -13962,6 +14751,11 @@ cmd_banlist.autocomplete("server")(_server_autocomplete)
 whitelist_add.autocomplete("server")(_server_autocomplete)
 whitelist_remove.autocomplete("server")(_server_autocomplete)
 whitelist_show.autocomplete("server")(_server_autocomplete)
+whitelist_enable.autocomplete("server")(_server_autocomplete)
+whitelist_disable.autocomplete("server")(_server_autocomplete)
+prioritylist_add.autocomplete("server")(_server_autocomplete)
+prioritylist_remove.autocomplete("server")(_server_autocomplete)
+prioritylist_show.autocomplete("server")(_server_autocomplete)
 send_whitelist_panel.autocomplete("server")(_server_autocomplete)
 cmd_positions.autocomplete("server")(_server_autocomplete)
 cmd_search.autocomplete("server")(_server_autocomplete)
@@ -29809,6 +30603,8 @@ async def cmd_hilfe(interaction: discord.Interaction):
         "`/whitelist add <spieler>` — Auf die Nitrado-Whitelist setzen (Komma = mehrere)\n"
         "`/whitelist remove <spieler>` — Von der Nitrado-Whitelist entfernen\n"
         "`/whitelist show` — Nitrado-Whitelist anzeigen\n"
+        "`/whitelist enable` / `/whitelist disable` — Whitelist ein-/ausschalten\n"
+        "`/prioritylist add|remove|show <spieler>` — Prioritätsliste (Warteschlange überspringen)\n"
         "`/send whitelist panel <panel> <admin>` — Whitelist-Anmelde-Panel senden\n"
         "`/admin_position` — Letzte Positionen\n"
         "`/spieler_suche <name>` — Spieler in Logs suchen",
@@ -29818,6 +30614,8 @@ async def cmd_hilfe(interaction: discord.Interaction):
         "`/whitelist add <player>` — Add to the Nitrado whitelist (comma = multiple)\n"
         "`/whitelist remove <player>` — Remove from the Nitrado whitelist\n"
         "`/whitelist show` — Show the Nitrado whitelist\n"
+        "`/whitelist enable` / `/whitelist disable` — Turn the whitelist on/off\n"
+        "`/prioritylist add|remove|show <player>` — Priority list (skip the join queue)\n"
         "`/send whitelist panel <panel> <admin>` — Send the whitelist signup panel\n"
         "`/admin_position` — Last known positions\n"
         "`/player_search <name>` — Search for a player in the logs"
@@ -54433,15 +55231,76 @@ def _scheduled_task_payload(t: Dict) -> Dict[str, Any]:
         "channel_pflicht": bool(meta.get("channel_pflicht")),
         "post_wenn_leer": bool(t.get("post_wenn_leer")),
         "nachricht_ersetzen": bool(t.get("nachricht_ersetzen")),
+        **_rotation_payload(t),
     }
 
 
-def _scheduled_task_aus_anfrage(data: dict, vorhanden: Optional[Dict] = None):
+def _rotation_payload(t: Dict) -> Dict[str, Any]:
+    """Zusatzfelder des Kartenwechsels (leer bei allen anderen Aufgaben-Typen)."""
+    if t.get("task") != "map_rotation":
+        return {}
+    steps = t.get("steps") if isinstance(t.get("steps"), list) else []
+    n = len(steps)
+    idx = int(t.get("step_index", 0)) % n if n else 0
+    zone = _zeitzone_gueltig(t.get("zeitzone_wirksam")) or "Europe/Berlin"
+    return {
+        "steps": steps, "step_index": idx,
+        "naechste_karte": steps[idx]["map"] if n else None,
+        "ankuendigung": t.get("ankuendigung", True) is not False,
+        "ankuendigung_channel_id": t.get("ankuendigung_channel_id"),
+        "zeitzone": t.get("zeitzone", "auto"), "zeitzone_wirksam": zone,
+        "start_lokal": _epoch_zu_lokal(t.get("initial_execution"), zone),
+        "letzter_wechsel": t.get("letzter_wechsel"), "letzte_karte": t.get("letzte_karte"),
+        "fehlversuche": int(t.get("fehlversuche", 0) or 0),
+    }
+
+
+def _rotation_felder_aus_anfrage(data: dict, vorhanden: Optional[Dict], auto_zone: str):
+    """Kartenwechsel-Felder prüfen → (werte, fehler). Die Startzeit kommt als
+    Uhrzeit in der gewählten Zeitzone (``start_lokal``) – nicht in der des Browsers."""
+    v = vorhanden or {}
+    schritte, fehler = _rotation_schritte_pruefen(data.get("steps", v.get("steps")))
+    if fehler:
+        return None, fehler
+    wahl = str(data.get("zeitzone", v.get("zeitzone", "auto")) or "auto").strip()
+    if wahl != "auto" and not _zeitzone_gueltig(wahl):
+        return None, "Unbekannte Zeitzone."
+    wirksam = auto_zone if wahl == "auto" else wahl
+    initial = None
+    if data.get("start_lokal"):
+        initial = _start_lokal_zu_epoch(data.get("start_lokal"), wirksam)
+        if initial is None:
+            return None, "Startzeit ungültig (erwartet: Datum und Uhrzeit)."
+    ank_ch = data.get("ankuendigung_channel_id", v.get("ankuendigung_channel_id"))
+    if ank_ch not in (None, ""):
+        try:
+            int(str(ank_ch))
+        except (TypeError, ValueError):
+            return None, "Ankündigungs-Channel-ID muss eine Zahl sein."
+    return {
+        "steps": schritte, "zeitzone": wahl, "zeitzone_wirksam": wirksam,
+        "ankuendigung": bool(data.get("ankuendigung", v.get("ankuendigung", True))),
+        "ankuendigung_channel_id": None if ank_ch in (None, "") else str(ank_ch),
+        "_initial": initial,
+    }, None
+
+
+def _scheduled_task_aus_anfrage(data: dict, vorhanden: Optional[Dict] = None,
+                                auto_zone: str = "Europe/Berlin"):
     """Liest/validiert die Felder aus dem Formular. Gibt (werte, fehler)
     zurueck – bei einem Fehler ist werte None und fehler ein Text."""
     task = str(data.get("task", (vorhanden or {}).get("task", ""))).strip()
     if task not in SCHEDULED_TASK_TYPES:
         return None, "Unbekannter Aufgaben-Typ."
+
+    rotation = None
+    if task == "map_rotation":
+        rotation, fehler = _rotation_felder_aus_anfrage(data, vorhanden, auto_zone)
+        if fehler:
+            return None, fehler
+        if rotation["_initial"] is not None:
+            data = dict(data, initial_execution=rotation["_initial"])
+        data = dict(data, interval_seconds=sum(s["dauer"] for s in rotation["steps"]))
 
     try:
         initial = float(data["initial_execution"]) if "initial_execution" in data \
@@ -54495,12 +55354,15 @@ def _scheduled_task_aus_anfrage(data: dict, vorhanden: Optional[Dict] = None):
     nachricht_ersetzen = bool(data.get("nachricht_ersetzen",
                                        (vorhanden or {}).get("nachricht_ersetzen", False)))
 
-    return {
+    werte = {
         "task": task, "initial_execution": initial, "interval_seconds": interval,
         "note": note, "channel_ignore": channel_ignore,
         "channel_id": None if channel_ignore or channel_id in (None, "") else str(channel_id),
         "post_wenn_leer": post_wenn_leer, "nachricht_ersetzen": nachricht_ersetzen,
-    }, None
+    }
+    if rotation is not None:
+        werte.update({k: v for k, v in rotation.items() if k != "_initial"})
+    return werte, None
 
 
 async def list_scheduled_tasks(request: web.Request) -> web.Response:
@@ -54514,11 +55376,17 @@ async def list_scheduled_tasks(request: web.Request) -> web.Response:
     if denied is not None:
         return denied
     _auto_restart_migrieren(_c)   # noch aktiver Alt-Plan aus /auto restart erscheint hier als Aufgabe
+    zone, quelle = await _server_zeitzone(_c)
     return ok({"tasks": [_scheduled_task_payload(t) for t in _scheduled_tasks(_c)],
                "task_types": [{"key": k, "label": v["label"],
                               "channel_pflicht": bool(v.get("channel_pflicht")),
-                              "online_liste_optionen": bool(v.get("online_liste_optionen"))}
+                              "online_liste_optionen": bool(v.get("online_liste_optionen")),
+                              "kartenwechsel": bool(v.get("kartenwechsel"))}
                              for k, v in SCHEDULED_TASK_TYPES.items()],
+               "karten": [{"key": k, "label": _karten_anzeige(k)} for k in _KARTEN_AUSWAHL],
+               "aktuelle_karte": _canonical_map_name(str(_c.get("map_name") or "")),
+               "zeitzone_auto": zone, "zeitzone_quelle": quelle,
+               "zeitzonen": list(ZEITZONEN_AUSWAHL),
                "kategorie_stufe": _module_tier("auto_tasks")})
 
 
@@ -54536,17 +55404,25 @@ async def create_scheduled_task(request: web.Request) -> web.Response:
     if denied is not None:
         return denied
     data = await body(request)
-    werte, fehler = _scheduled_task_aus_anfrage(data)
+    auto_zone, _quelle = await _server_zeitzone(_c)
+    werte, fehler = _scheduled_task_aus_anfrage(data, None, auto_zone)
     if fehler:
         return err(fehler)
     if not werte["channel_ignore"] and werte["channel_id"] and _c.guild_id is not None:
         denied = _kanal_gehoert_guilds(_c.guild_ids, int(werte["channel_id"]))
         if denied is not None:
             return denied
+    if werte.get("ankuendigung_channel_id") and _c.guild_id is not None:
+        denied = _kanal_gehoert_guilds(_c.guild_ids, int(werte["ankuendigung_channel_id"]))
+        if denied is not None:
+            return denied
 
     task = dict(werte)
     task["id"] = _naechste_scheduled_task_id(_c)
     task["next_execution"] = task["initial_execution"]
+    if task["task"] == "map_rotation":
+        task["step_index"] = 0
+        task["fehlversuche"] = 0
     _scheduled_tasks(_c).append(task)
     _scheduled_tasks_save(_c)
     return ok(_scheduled_task_payload(task))
@@ -54573,19 +55449,28 @@ async def update_scheduled_task(request: web.Request) -> web.Response:
     if not task:
         return err("Aufgabe nicht gefunden.", 404)
     data = await body(request)
-    werte, fehler = _scheduled_task_aus_anfrage(data, task)
+    auto_zone, _quelle = await _server_zeitzone(_c)
+    werte, fehler = _scheduled_task_aus_anfrage(data, task, auto_zone)
     if fehler:
         return err(fehler)
     if not werte["channel_ignore"] and werte["channel_id"] and _c.guild_id is not None:
         denied = _kanal_gehoert_guilds(_c.guild_ids, int(werte["channel_id"]))
         if denied is not None:
             return denied
+    if werte.get("ankuendigung_channel_id") and _c.guild_id is not None:
+        denied = _kanal_gehoert_guilds(_c.guild_ids, int(werte["ankuendigung_channel_id"]))
+        if denied is not None:
+            return denied
 
     # Aendert sich der Zeitpunkt/das Intervall, gilt der neue Plan ab jetzt -
     # sonst koennte eine gerade erst bearbeitete Aufgabe sofort (erneut) feuern.
     zeit_geaendert = (werte["initial_execution"] != task.get("initial_execution")
-                      or werte["interval_seconds"] != task.get("interval_seconds"))
+                      or werte["interval_seconds"] != task.get("interval_seconds")
+                      or werte.get("steps") != task.get("steps"))
     task.update(werte)
+    if zeit_geaendert and task.get("task") == "map_rotation":
+        task["step_index"] = 0                      # geänderter Plan beginnt wieder beim ersten Schritt
+        task["fehlversuche"] = 0
     if werte["channel_ignore"] or werte.get("channel_id") or task.get("task") != "restart_server":
         # Eigener Channel gewaehlt (oder anderer Typ): nicht mehr "ueber den restart-Feed"
         task.pop("restart_feed", None)
@@ -61118,6 +62003,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "3e8f3446b769d3d35f95bf691ffdf82beebbaff95872170c285fb2869780f93f",
     ),
     "app.js": (
+        "df2cf11148a28015618bc736087f6d1330bf9b326b39b56e1cf64eb8895d571c",
         "bbffe58380f061fc4c8db16114c0d531174f974a2f3e07d8148ba123d8103b83",
         "2d7c460099f2c20e50d9b4b075f4a4f4c075237bc77ead8adce3ddc324f9e231",
         "c4da26626e1adddb6ad1bd6f641dba6da3750e91c7f3724c767564453fa4ce25",
