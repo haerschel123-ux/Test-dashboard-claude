@@ -44324,6 +44324,29 @@ def _fremder_besitzer(sess: Optional[Dict[str, Any]],
     return bool(besitzer and meine and besitzer != meine)
 
 
+def _nur_besitzer(request: web.Request, conn: Optional["ServerConnection"],
+                  text: str) -> Optional[web.Response]:
+    """Für Aktionen, die NIE über Dashboard-Permissions delegierbar sind (Rechte
+    vergeben, Discord-Server zuordnen). None = darf, sonst 403.
+
+    Prüft den tatsächlichen Eigentümer statt nur ``is_guest`` in der Sitzung –
+    das Kennzeichen wird bloß beim Anmelden/Umschalten gesetzt. Der
+    Bot-Betreiber darf immer."""
+    sess = _sess_get(request)
+    if sess and sess.get("is_admin"):
+        return None
+    if _fremder_besitzer(sess, conn) or (
+            sess and sess.get("is_guest") and not _gehoert_konto(sess, conn)):
+        return err(text, 403)
+    return None
+
+
+def _gehoert_konto(sess: Dict[str, Any], conn: Optional["ServerConnection"]) -> bool:
+    meine = str(((sess.get("discord") or {}).get("id")) or "").strip()
+    return bool(conn is not None and meine
+                and str(conn.data.get("owner_discord_id") or "").strip() == meine)
+
+
 _BESITZER_GEWECHSELT = ("Dieser Nitrado-Server gehört inzwischen einem anderen "
                         "Discord-Konto. Bitte neu anmelden.")
 
@@ -44845,8 +44868,11 @@ def _session_guilds(request: web.Request) -> List[int]:
             except (TypeError, ValueError):
                 continue
         return out
-    conn = _conn_for_session(sess)
-    return list(conn.guild_ids) if conn is not None else []
+    # Ueber _session_conn statt _conn_for_session: sonst sehen fruehere Besitzer
+    # und entfernte Gaeste mit einer alten Sitzung weiter Mitglieder, Rollen und
+    # Channels. Der modul_key laesst nur die pauschale Premium-Sperre aus.
+    conn, denied = _session_conn(request, "guild_auswahl")
+    return list(conn.guild_ids) if denied is None and conn is not None else []
 
 
 async def _refresh_server_name(conn: ServerConnection) -> None:
@@ -46341,6 +46367,12 @@ async def post_setup_guild(request: web.Request) -> web.Response:
     # Angemeldete eine beliebige fremde Guild-ID in die globale Konfiguration
     # schreiben und dort die Befehle synchronisieren lassen.
     conn, denied = _session_conn(request)
+    if denied is not None:
+        return denied
+    # Gaeste nie: "eigener_bestand" weiter unten traefe auf einen Gast zu, der
+    # selbst Kunde ist - er haengte den fremden Server in seinen eigenen Discord.
+    denied = _nur_besitzer(request, conn, "Nur der Server-Eigentümer kann den "
+                                          "Discord-Server zuordnen.")
     if denied is not None:
         return denied
     data = await body(request)
@@ -55728,6 +55760,10 @@ async def api_subcmd_permissions(request: web.Request) -> web.Response:
     conn, denied = _session_conn(request, "permissions.subcommands")
     if denied is not None:
         return denied
+    denied = _nur_besitzer(request, conn, "Nur der Server-Eigentümer kann "
+                                          "Befehls-Rechte verwalten.")
+    if denied is not None:
+        return denied
     denied = await _modul_pruefen("permissions.subcommands", request, conn)
     if denied is not None:
         return denied
@@ -55751,6 +55787,10 @@ async def api_subcmd_permissions(request: web.Request) -> web.Response:
 
 async def post_subcmd_permissions(request: web.Request) -> web.Response:
     conn, denied = _session_conn(request, "permissions.subcommands")
+    if denied is not None:
+        return denied
+    denied = _nur_besitzer(request, conn, "Nur der Server-Eigentümer kann "
+                                          "Befehls-Rechte verwalten.")
     if denied is not None:
         return denied
     denied = await _modul_pruefen("permissions.subcommands", request, conn)
@@ -55807,9 +55847,10 @@ def _dash_perm_owner_only(request: web.Request
     conn, denied = _session_conn(request)
     if denied is not None:
         return None, denied
-    sess = _sess_get(request)
-    if sess and sess.get("is_guest") and not sess.get("is_admin"):
-        return None, err("Nur der Server-Eigentümer kann Dashboard-Zugänge verwalten.", 403)
+    denied = _nur_besitzer(request, conn, "Nur der Server-Eigentümer kann "
+                                          "Dashboard-Zugänge verwalten.")
+    if denied is not None:
+        return None, denied
     return conn, None
 
 
@@ -58041,7 +58082,11 @@ async def api_server_general_copy(request: web.Request) -> web.Response:
     schluessel = _GENERAL_KARTEN_SCHLUESSEL.get(karte)
     if not schluessel:
         return err("Unbekannte Karte.")
-    ziele = _general_andere_server(conn)
+    # Ein Gast darf nur dorthin kopieren, wo er selbst "Server: Bearbeiten" hat -
+    # nicht auf alle uebrigen Server des Eigentuemers.
+    ziele = [z for z in _general_andere_server(conn)
+             if _dash_perm_allowed(_sess_get(request), connections.for_service(z["service_id"]),
+                                   "server", "edit")]
     if not ziele:
         return err("Du hast keine weiteren Server, auf die kopiert werden könnte.", 409)
     quelle = _general_payload(conn)
