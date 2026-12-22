@@ -42737,7 +42737,7 @@ _SESS_PUBLIC_EXACT = ("/", "/index.html", "/api/session", "/favicon.ico", "/api/
 _SESS_OHNE_TOKEN = ("/api/my-guilds", "/api/my-guilds/select", "/api/options",
                      "/api/consent", "/api/bugreport", "/api/bugreport/status",
                      # Spracheinstellung des Kontos: ein Spieler hat nie einen Token, soll die Sprache aber wechseln koennen
-                     "/api/sprache", "/api/design")
+                     "/api/sprache", "/api/design", "/api/tool-favoriten")
 # Der Spielerbereich: ebenfalls nur mit Discord-Anmeldung, aber ganz ohne Nitrado-Token - ein Spieler hat nie
 # einen. Die Absicherung macht jeder Handler selbst ueber _spieler_ctx (Mitgliedschaft, Server, Rollen).
 _SESS_SPIELER_PREFIX = "/api/me/"
@@ -47001,6 +47001,7 @@ async def api_get_session(request: web.Request) -> web.Response:
         "consent_ok": _consent_ok(discord_user),
         "sprache": _sprache_von(discord_user),
         "design": _design_von(discord_user),
+        "tool_favoriten": _tool_favoriten_von(discord_user),
         # Name und Bild des Bots fuer die Kopfzeile – oeffentliche Discord-Angaben,
         # kein Token und keine Application-ID.
         "bot": _bot_identity(),
@@ -47123,12 +47124,44 @@ async def post_design(request: web.Request) -> web.Response:
     wert, fehler = _design_pruefen((await body(request)).get("design"))
     if fehler is not None:
         return err(fehler, 400)
-    if wert:
-        cfg.design[str(discord_user["id"])] = wert
-    else:
-        cfg.design.pop(str(discord_user["id"]), None)
-    cfg.save(DESIGN_FILE, cfg.design)
+    _design_ablegen(str(discord_user["id"]), wert, _tool_favoriten_von(discord_user))
     return ok({"design": wert})
+
+
+def _design_ablegen(uid: str, design: Dict[str, Any], favoriten: List[str]) -> None:
+    """Aussehen und Tool-Favoriten eines Kontos zusammen speichern; ist beides leer, verschwindet der Eintrag ganz."""
+    eintrag = dict(design)
+    if favoriten:
+        eintrag["tool_favoriten"] = favoriten
+    if eintrag:
+        cfg.design[uid] = eintrag
+    else:
+        cfg.design.pop(uid, None)
+    cfg.save(DESIGN_FILE, cfg.design)
+
+
+def _tool_favoriten_von(discord_user: Optional[Dict[str, Any]]) -> List[str]:
+    if not discord_user or not discord_user.get("id"):
+        return []
+    eintrag = cfg.design.get(str(discord_user["id"]))
+    roh = eintrag.get("tool_favoriten") if isinstance(eintrag, dict) else None
+    bekannt = {t[0] for t in _TOOL_LISTE}
+    return [k for k in roh if isinstance(k, str) and k in bekannt] if isinstance(roh, list) else []
+
+
+async def post_tool_favoriten(request: web.Request) -> web.Response:
+    """Die als Favorit markierten Tools am Discord-Konto speichern (ganze Liste, Reihenfolge = Anzeige)."""
+    sess = _sess_get(request)
+    discord_user = (sess or {}).get("discord")
+    if not sess or not discord_user or not discord_user.get("id"):
+        return err("Bitte zuerst mit Discord anmelden.", 401)
+    roh = (await body(request)).get("tools")
+    bekannt = {t[0] for t in _TOOL_LISTE}
+    if not isinstance(roh, list) or any(not isinstance(k, str) or k not in bekannt for k in roh):
+        return err("Unbekanntes Tool.", 400)
+    liste = list(dict.fromkeys(roh))
+    _design_ablegen(str(discord_user["id"]), _design_von(discord_user) or {}, liste)
+    return ok({"tools": liste})
 
 
 async def post_logout(request: web.Request) -> web.Response:
@@ -47453,6 +47486,190 @@ async def set_feed(request: web.Request) -> web.Response:
     _audit_add("dashboard", _audit_actor(_sess_get(request)),
                "Feed gesetzt", f"{log_type} → {channel_id} · {conn.name}")
     return ok({"log_type": log_type, "channel_id": str(channel_id)})
+
+
+async def set_feeds_mehrere(request: web.Request) -> web.Response:
+    """Mehrere Feeds auf einmal: gemeinsamer Channel und/oder an/aus. Body: {"keys": [...], "channel_id": "…", "enabled": bool}.
+
+    Schon eingerichtete Feeds behalten Farbe, Notiz, Sprüche und Schalter - geändert wird nur, was mitkommt. Neue bekommen
+    dieselben Vorgaben wie der Einzeldialog. Was nicht geht (nicht freigeschaltet, kein Channel), wird übersprungen und
+    mit Grund genannt, statt die ganze Auswahl abzulehnen."""
+    gid = request.match_info["guild_id"]
+    if not gid.isdigit() or int(gid) not in _session_guilds(request):
+        return err("Dieser Discord-Server gehört nicht zu deinem Nitrado-Server.", 403)
+    conn, fehler = _session_conn(request)
+    if fehler is not None:
+        return fehler
+    fehler = await _dash_gate(request, conn, "feeds", "edit")
+    if fehler is not None:
+        return fehler
+    if conn.guild_ids and int(gid) not in conn.guild_ids:
+        return err("Dieser Discord-Server gehört nicht zu deinem Nitrado-Server.", 403)
+    data = await body(request)
+    keys = data.get("keys")
+    if not isinstance(keys, list) or not keys or any(not isinstance(k, str) or k not in FEED_TYPES for k in keys):
+        return err("Bitte mindestens einen gültigen Feed auswählen.")
+    keys = list(dict.fromkeys(keys))
+    kanal: Optional[int] = None
+    if data.get("channel_id") not in (None, "", "0"):
+        try:
+            kanal = int(data["channel_id"])
+        except (TypeError, ValueError):
+            return err("Ungültige Channel-ID.")
+        fehler = _kanal_gehoert_guild(int(gid), kanal)
+        if fehler is not None:
+            return fehler
+    an = data.get("enabled")
+    if an is not None and not isinstance(an, bool):
+        return err("Ungültiger Wert für enabled.")
+    if kanal is None and an is None:
+        return err("Bitte einen Channel wählen.")
+    fehler = _dash_rate_limited(request, "feeds.mehrere", 3)     # eigener Takt: ein abgebrochener Feed-Dialog sperrt sonst mit
+    if fehler is not None:
+        return fehler
+    sess = _sess_get(request)
+    ziel = cfg.server_feeds(int(gid), conn.service_id, anlegen=True)
+    geaendert: List[str] = []
+    uebersprungen: List[Dict[str, str]] = []
+    for key in keys:
+        if not await _module_erlaubt(key, sess, conn):
+            uebersprungen.append({"key": key, "grund": "Für deinen Server aktuell nicht freigeschaltet."})
+            continue
+        bisher = cfg.feed_settings(int(gid), key, conn.service_id)
+        if bisher is None and kanal is None:
+            uebersprungen.append({"key": key, "grund": "Noch kein Channel eingerichtet."})
+            continue
+        aktiv = an if an is not None else (bisher["enabled"] if bisher else True)
+        if key == "ce_events" and aktiv and not (bisher and bisher["enabled"]) and await _ce_aktivierung_pruefen(conn) is not None:
+            uebersprungen.append({"key": key, "grund": "Dafür fehlen Log-Schalter auf dem Server – bitte einzeln öffnen."})
+            continue
+        eintrag = dict(bisher) if bisher else {"colour": FEED_TYPES[key]["farbe"], "location": True, "footer_ts": False, "note": ""}
+        if eintrag.get("sprueche") is None:
+            eintrag.pop("sprueche", None)
+        eintrag["enabled"] = aktiv
+        if kanal is not None:
+            eintrag["channel_id"] = kanal
+        ziel[key] = eintrag
+        geaendert.append(key)
+    if geaendert:
+        cfg.save_guilds()
+        was = " · ".join(filter(None, [f"→ {kanal}" if kanal else "", "" if an is None else ("aktiviert" if an else "pausiert")]))
+        _audit_add("dashboard", _audit_actor(sess), f"{len(geaendert)} Feeds geändert",
+                   f"{', '.join(geaendert)[:300]} {was} · {conn.name}")
+    return ok({"geaendert": geaendert, "uebersprungen": uebersprungen})
+
+
+_FEED_VORSCHAU_URSACHE = {
+    "zombie_death": "ZmbM_SoldierNormal", "wolf_death": "Animal_CanisLupus_Grey", "bear_death": "Animal_UrsusArctos",
+    "fall_death": "FallDamage", "fire_death": "Fireplace", "explosion_death": "RGD5Grenade", "trap_death": "BearTrap",
+    "barbed_wire_death": "BarbedWire", "vehicle_death": "OffroadHatchback", "bleed_out_death": "Bleeding", "unknown_death": "Unknown",
+    "animal_hit": "Animal_CanisLupus_Grey", "trap_hit": "BearTrap", "fire_hit": "Fireplace", "explosion_hit": "RGD5Grenade",
+    "fall_damage_hit": "FallDamage", "vehicle_hit": "OffroadHatchback", "barbed_wire_hit": "BarbedWire"}
+
+
+def _feed_vorschau_ereignis(key: str, karte: str) -> Optional[Dict[str, Any]]:
+    """Ein erfundenes Ereignis für die Vorschau eines Feeds, mit einem echten Ort der aktuellen Karte."""
+    ort = (_MAP_LOCATIONS.get(karte) or _MAP_LOCATIONS["ChernarusPlus"])[0]
+    pos, pos2 = f"{ort[1]:.1f}, {ort[2]:.1f}, 180.0", f"{ort[1] + 160:.1f}, {ort[2] - 90:.1f}, 182.0"
+    ev: Dict[str, Any] = {"timestamp": "18:24:07", "position": pos, "player": "Falke_21", "player_id": "kX7Qm2vT9A="}
+    if key in ("kill", "long_range_kill"):
+        return dict(ev, type="kill_pvp", killer="Falke_21", killer_id="kX7Qm2vT9A=", victim="Nordwind", victim_id="pL2vT8sE4B=",
+                    weapon="M4-A1" if key == "kill" else "Mosin 91/30", distance="182" if key == "kill" else "612", killer_position=pos2)
+    if key == "suicide_death":
+        return dict(ev, type="suicide")
+    if key.endswith("_death"):
+        return dict(ev, type="kill_env", cause=_FEED_VORSCHAU_URSACHE.get(key, "Unknown"))
+    if key.endswith("_hit"):
+        gegner = _FEED_VORSCHAU_URSACHE.get(key, "Falke_21")
+        return dict(ev, type="damage", attacker=gegner, attacker_id="kX7Qm2vT9A=", victim="Nordwind", victim_id="pL2vT8sE4B=",
+                    hit_zone="Torso", damage="37", weapon="M4-A1" if key == "player_hit" else "?", distance="145" if key == "player_hit" else "?",
+                    attacker_position=pos2)
+    einfach = {"connect": "connect", "disconnect": "disconnect", "connection_attempt": "connecting", "unconscious": "unconscious",
+               "conscious": "conscious"}
+    if key in einfach:
+        return dict(ev, type=einfach[key])
+    if key == "emote":
+        return dict(ev, type="emote", emote="EmoteGreeting", item=None)
+    if key in ("flag_raise", "flag_lower"):
+        return dict(ev, type="basebuild", aktion="raised" if key == "flag_raise" else "lowered", item="Flag_NAPA")
+    if key in ("build", "dismantle", "place", "pack", "fold", "repair", "mount", "unmount", "bury", "unbury"):
+        return dict(ev, type="basebuild", aktion=key, item="Fence")
+    if key == "combat_log":
+        return dict(ev, type="combat_log", sekunden=12, gegner="Nordwind")
+    if key == "rage_quit":
+        return dict(ev, type="rage_quit", sekunden=8, killer="Nordwind")
+    if key == "killstreak":
+        return dict(ev, type="killstreak", streak=5, victim="Nordwind")
+    if key == "admin_action":
+        return dict(ev, type="admin_action", admin="Admin_Birke", admin_id="bK3rN6fL1E=", command="teleport")
+    if key == "server_restart":
+        return {"type": "server_restart", "timestamp": "18:24:07", "gestartet": "18:24:07", "datei": "DayZServer_PS4_x64.ADM"}
+    return None
+
+
+def _feed_vorschau(conn: ServerConnection, key: str, feed: Dict[str, Any], unter: Optional[str] = None) -> Optional[discord.Embed]:
+    """Die Nachricht, die dieser Feed mit den (noch ungespeicherten) Einstellungen posten würde - gebaut vom selben Code wie
+    im Betrieb. None = für diesen Feed gibt es keine Vorschau (Datei-Downloads, Berichte)."""
+    marke = _AKTUELLER_SERVER.set(conn)
+    try:
+        sprache = _feed_sprache(conn)
+        if key in _SPRUECHE_BOT:
+            art = unter if unter in _SPRUECHE_BOT[key] else next(iter(_SPRUECHE_BOT[key]))
+            satz = _SPRUECHE_BOT[key][art]
+            werte: Dict[str, Optional[str]] = {**{n: None for n in satz["platzhalter"] + satz["mehr"]}, **_spruch_server_werte(conn, "18:24 UTC"),
+                "player": "**Falke_21**", "menge": "2", "item": _tx(sprache, "Holzkiste", "Wooden crate"), "neustarts": "3",
+                "gewinn": "Mosin", "inhalt": "1x Mosin 91/30", "preis": _fmt_money(500, conn), "ort": "Vybor", "coords": "4600 / 8300",
+                "map_link": _tx(sprache, "Karte", "Map"), "nummer": "128"}
+            eigene = feed.get("sprueche")
+            zeilen = _spruch_zeilen_pruefen(eigene.get(art)) if isinstance(eigene, dict) else None
+            text = _spruch_auswaehlen(zeilen if isinstance(zeilen, list) else [], satz["en" if sprache == "en" else "de"], werte, sprache)
+            titel = {"kauf": ("🛒 SHOP-KAUF", "🛒 SHOP PURCHASE"), "miete": ("🚗 MIET-KAUF", "🚗 RENTAL PURCHASE"),
+                     "rad": ("🎡 GLÜCKSRAD", "🎡 WHEEL OF FORTUNE")}[art]
+            e = discord.Embed(title=_tx(sprache, *titel), description=text, color=0x3498DB if key == "shop_log" else 0xF1C40F)
+            if key == "shop_log":
+                e.add_field(name=_tx(sprache, "Preis", "Price"), value=werte["preis"] or "", inline=True)
+                e.add_field(name=_tx(sprache, "Ort", "Location"), value="4600.0 / 8300.0", inline=True)
+            return _mit_symbolen(e)
+        if key == "restart":
+            return _mit_symbolen(DayZBot._restart_countdown_bauen(bot, conn, time.time() + 900, 15))
+        ev = _feed_vorschau_ereignis(key, _aktuelle_karte(conn))
+        e = EmbedBuilder.build(ev, None, sprache=sprache) if ev else None
+        if e is None or ev is None:
+            return None
+        if ev.get("killer_position") and feed.get("location", True):
+            positionen = {"Falke_21": {"position": ev["killer_position"]}}
+            e = EmbedBuilder.build(ev, positionen, sprache=sprache) or e
+        else:
+            positionen = {}
+        e = _feed_anwenden(e, feed)
+        _spruch_embed_anwenden(e, feed, key, ev, sprache, positionen, conn)
+        return _mit_symbolen(e, key)
+    finally:
+        _AKTUELLER_SERVER.reset(marke)
+
+
+async def post_feed_vorschau(request: web.Request) -> web.Response:
+    """Vorschau eines Feeds. Speichert und postet nichts; prüft Sprüche genauso wie das Speichern."""
+    key = request.match_info["log_type"]
+    if key not in FEED_TYPES:
+        return err(f"Unbekannter Feed-Typ: {key}")
+    conn, fehler = _session_conn(request)
+    if fehler is not None:
+        return fehler
+    fehler = await _dash_gate(request, conn, "feeds", "view")
+    if fehler is not None:
+        return fehler
+    data = await body(request)
+    farbe = str(data.get("colour") or "").lstrip("#")
+    feed: Dict[str, Any] = {"location": bool(data.get("location", True)), "footer_ts": bool(data.get("footer_ts", False)),
+                            "colour": int(farbe, 16) if re.fullmatch(r"[0-9a-fA-F]{6}", farbe) else FEED_TYPES[key]["farbe"]}
+    if data.get("sprueche") is not None and (key in _SPRUECHE or key in _SPRUECHE_BOT):
+        sprueche, fehler_text = _sprueche_feld_pruefen(key, data["sprueche"])
+        if fehler_text is not None:
+            return err(fehler_text)
+        feed["sprueche"] = sprueche
+    e = _feed_vorschau(conn, key, feed, str(data.get("unter") or "") or None)
+    return ok({"embed": e.to_dict() if e is not None else None})
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -60756,7 +60973,7 @@ before a consumer arbitration board.</p>
 """
 
 _DATENSCHUTZ_DE = """
-<p><i>Stand: 15. November 2026</i></p>
+<p><i>Stand: 22. Dezember 2026</i></p>
 <h2>1. Verantwortlicher</h2>
 <p>Deacon Härschel, Roermonder Straße 48, 41812 Erkelenz<br>
 E-Mail: adminbrigardekillfeed@gmail.com</p>
@@ -60913,11 +61130,24 @@ Anliegens. Rechtsgrundlage: Art. 6 Abs. 1 lit. b bzw. lit. f DSGVO.</p>
 Werbe-Cookies: das Session-Cookie zur Anmeldung (läuft nach max. 12 Stunden Inaktivität
 ab), ein kurzlebiges Cookie zur Absicherung der Discord-Anmeldung (wenige Minuten) und
 auf der Verifizierungsseite die Gerätekennung <code>bkf_geraet</code> (siehe Ziffer 10).
-Die gewählte Sprache wird auf dem Server und im Browser (lokaler Speicher) gemerkt. Rechtsgrundlage: § 25 Abs. 2 Nr. 2
-TDDDG und Art. 6 Abs. 1 lit. f DSGVO.</p>
+Deine Anzeige-Einstellungen werden zusammen mit deiner Discord-ID auf dem Server
+gespeichert, damit sie auf jedem Gerät gelten: die gewählte Sprache, das Aussehen des
+Dashboards (Layout, Farben, Helligkeit, Schriftart und -größe) und als Favoriten markierte
+Tools. Im Browser (lokaler Speicher) liegen eine Kopie dieser Auswahl für den schnellen
+Seitenaufbau sowie eingeklappte Bereiche und zuletzt benutzte Tools; die beiden letzten
+Angaben verlassen dein Gerät nicht. Rechtsgrundlage: § 25 Abs. 2 Nr. 2 TDDDG und Art. 6 Abs. 1
+lit. f DSGVO (berechtigtes Interesse an einer Anzeige nach deinen Wünschen).</p>
+<p><b>Kartenbilder und Profilbilder:</b> Zeigt das Dashboard oder der Spielerbereich eine
+Landkarte (auch die kleine Karte auf der Übersicht), lädt dein Browser die Kartenbilder
+direkt von <code>static.xam.nu</code>, dem Kartendienst der Seite dayz.xam.nu. Profilbilder
+und Server-Emojis kommen direkt von Discord (<code>cdn.discordapp.com</code>). Dabei wird
+technisch bedingt deine IP-Adresse an den jeweiligen Anbieter übermittelt. Rechtsgrundlage:
+Art. 6 Abs. 1 lit. f DSGVO (Interesse an der Darstellung der Karte und der Profile).
+Schriften liefert dieser Dienst selbst aus.</p>
 <h2>18. Empfänger und Auftragsverarbeiter</h2>
 <p>Je nach Verarbeitung sind Empfänger: Discord (Login, Bot, Veröffentlichung in
-Kanälen), Nitrado (dein eigener Server-Zugang), PebbleHost (Hosting), OpenRouter und
+Kanälen, Profilbilder), der Kartendienst xam.nu (Kartenbilder, siehe Ziffer 17), Nitrado
+(dein eigener Server-Zugang), PebbleHost (Hosting), OpenRouter und
 das gewählte KI-Modell (nur bei aktivem KI-Helfer), proxycheck.io (nur bei aktiver
 VPN-Prüfung), die Betreiber der Discord-Server, auf denen du verifiziert wirst (nur
 Ergebnis und verknüpfte Konten, keine IP-Adressen) und – bei Spenden – PayPal.</p>
@@ -60932,7 +61162,10 @@ Datenschutzhinweisen der jeweiligen Anbieter.</p>
 Aktionen. Verifizierungsdaten: nach Einstellung des Server-Betreibers, Standard 24
 Monate seit letzter Aktivität. Server-, Spieler- und Community-Daten (Kills, Zonen,
 Economy, Level, Banliste u. Ä.): bis zur Löschung auf Anfrage, auch nach Trennen deiner
-Server-Verbindung (siehe Ziffer 9). E-Mail-Anfragen: bis zur Erledigung.</p>
+Server-Verbindung (siehe Ziffer 9). Anzeige-Einstellungen (Sprache, Aussehen,
+Tool-Favoriten): bis du sie änderst, zurücksetzt oder ihre Löschung verlangst. Angaben im
+lokalen Speicher: bis du die Websitedaten deines Browsers löschst. E-Mail-Anfragen: bis
+zur Erledigung.</p>
 <h2>21. Automatisierte Entscheidungen</h2>
 <p>Bei der Verifizierung, dem Wortfilter und dem Honeypot können automatisch Folgen
 eintreten (z. B. keine Freischaltung, Löschen einer Nachricht, Kick oder Bann), wenn der
@@ -60961,7 +61194,7 @@ ergeben, jederzeit widersprechen.</p>
 """
 
 _DATENSCHUTZ_EN = """
-<p><i>Last updated: 15 November 2026</i></p>
+<p><i>Last updated: 22 December 2026</i></p>
 <h2>1. Controller</h2>
 <p>Deacon Härschel, Roermonder Straße 48, 41812 Erkelenz, Germany<br>
 Email: adminbrigardekillfeed@gmail.com</p>
@@ -61105,12 +61338,24 @@ sender address, content) solely to handle your request. Legal basis: Art. 6(1)(b
 <p>Only technically necessary cookies are used, no tracking or advertising cookies: the
 session cookie for login (expires after at most 12 hours of inactivity), a short-lived
 cookie securing the Discord login (a few minutes) and, on the verification page, the
-device identifier <code>bkf_geraet</code> (see Section 10). The selected language is
-remembered on the server and in the browser (local storage). Legal basis: Section 25(2)
-No. 2 TDDDG and Art. 6(1)(f) GDPR.</p>
+device identifier <code>bkf_geraet</code> (see Section 10). Your display settings are
+stored on the server together with your Discord ID so that they apply on every device: the
+selected language, the appearance of the dashboard (layout, colours, brightness, font and
+font size) and tools marked as favourites. The browser (local storage) keeps a copy of
+this choice for fast page loading as well as collapsed sections and recently used tools;
+the last two do not leave your device. Legal basis: Section 25(2) No. 2 TDDDG and
+Art. 6(1)(f) GDPR (legitimate interest in a display according to your wishes).</p>
+<p><b>Map images and profile pictures:</b> When the dashboard or the player area shows a
+map (including the small map on the overview), your browser loads the map images directly
+from <code>static.xam.nu</code>, the map service of dayz.xam.nu. Profile pictures and
+server emojis come directly from Discord (<code>cdn.discordapp.com</code>). For technical
+reasons, your IP address is transmitted to the respective provider. Legal basis:
+Art. 6(1)(f) GDPR (interest in displaying the map and profiles). Fonts are served by this
+service itself.</p>
 <h2>18. Recipients and processors</h2>
 <p>Depending on the processing, recipients are: Discord (login, bot, publication in
-channels), Nitrado (your own server access), PebbleHost (hosting), OpenRouter and the
+channels, profile pictures), the map service xam.nu (map images, see Section 17), Nitrado
+(your own server access), PebbleHost (hosting), OpenRouter and the
 selected AI model (only with the AI helper enabled), proxycheck.io (only with the VPN
 check enabled), the operators of the Discord servers where you are verified (only the
 result and linked accounts, no IP addresses) and – for donations – PayPal.</p>
@@ -61125,7 +61370,9 @@ respective providers.</p>
 Verification data: according to the server operator's setting, default 24 months since
 last activity. Server, player and community data (kills, zones, economy, levels, ban
 list etc.): until deletion on request, even after disconnecting your server (see
-Section 9). Email requests: until resolved.</p>
+Section 9). Display settings (language, appearance, favourite tools): until you change or
+reset them or request their deletion. Data in local storage: until you delete your
+browser's website data. Email requests: until resolved.</p>
 <h2>21. Automated decisions</h2>
 <p>Verification, the word filter and the honeypot can automatically lead to
 consequences (e.g. no access, deletion of a message, kick or ban) if the server
@@ -61669,10 +61916,13 @@ def build_app() -> web.Application:
     r.add_get("/api/dashboard/rate-limit-status", api_dash_rate_limit_status)
     r.add_post("/api/sprache", post_sprache)
     r.add_post("/api/design", post_design)
+    r.add_post("/api/tool-favoriten", post_tool_favoriten)
 
     # ── Feeds ──
     r.add_get("/api/feeds", get_feeds)
     r.add_post("/api/feeds/{guild_id}/{log_type}", set_feed)
+    r.add_post("/api/feeds/{guild_id}", set_feeds_mehrere)
+    r.add_post("/api/feeds/{guild_id}/{log_type}/vorschau", post_feed_vorschau)
 
     # ── Diagnose ──
     r.add_get("/api/diagnose", api_diagnose)
@@ -62565,6 +62815,7 @@ async def stop_dashboard() -> None:
 # neue Fassung ersetzt werden (siehe _extract_assets).
 _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
     "index.html": (
+        "92f5c157e41dc5e9152383d351912a01c982b66e8c15dcbe9a0e59502854d258",
         "8b8c86582f13d956acb6abc101aa9811f3efa7fc9e52ee50cd3fe57527bdcd47",
         "ee59a45a226efb5939f7f1520c7ed7858ce97f4a088189aed9f770f12cfd78ef",
         "331ab21f9ae834c3bd33a4781197f08cc6fc854dc20f754a8a3a6aeec18b98a8",
@@ -62608,6 +62859,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "7669dcb4c7cef2b712482e6d94f94e4a3498a23f60d9bc68d046728b9b420267",
     ),
     "styles.css": (
+        "544bc0fa23393c73295964347bac10ccd5ab4e23b39ae8d1def69f4dd5926ab4",
         "e6c4e72b52ce3ae68336b3414d75e5b3eb26b460b836eb3da00eb612e262c72d",
         "6d1149b018811dbe7575d015e75f0d490ce8bf9b2b5ba2934af91abe0f0f6579",
         "854cd5c0116ef9230d2534c486b88c6dff38df66194defb0c429309ea4add035",
@@ -62671,6 +62923,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "3e8f3446b769d3d35f95bf691ffdf82beebbaff95872170c285fb2869780f93f",
     ),
     "app.js": (
+        "472441a5f1c6995403f39669fd7e95f02fe3a1d0ef7fc8b74e4ee0b4546c9836",
         "4925acc2d033828f701fd6f14b68b920575a9efe1121e42dbe0d01d6e78951ac",
         "414ce43ff15bcfac33b250162ae2fb06266f3b7a9d718ffcde7cb117e948976a",
         "df2cf11148a28015618bc736087f6d1330bf9b326b39b56e1cf64eb8895d571c",
