@@ -77,6 +77,30 @@ except ImportError:
 from log_parser import DayZLogParser  # ausgelagert (siehe dortige Docstring)
 
 
+def _json_sicher_schreiben(path: str, data: Any, indent: Optional[int] = 2) -> None:
+    """JSON atomar speichern: erst komplett in eine Zwischendatei, dann umbenennen.
+
+    Direktes Schreiben leert die Datei zuerst – stirbt der Prozess dabei, fehlt
+    die Haelfte. Bei connections.json hiess das: 0 Server geladen, alle Kunden
+    weg. Nur fuer den Eigentuemer lesbar (0600), denn in config.json und
+    connections.json stehen Zugangsdaten. Fehler wirft die Funktion weiter."""
+    tmp = f"{path}.{os.getpid()}-{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=indent)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass                      # z. B. Windows/fremdes Dateisystem
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _berlin_tz():
     """Zeitzone Europe/Berlin – mit Fallback, falls die IANA-Zeitzonendaten
     fehlen (z. B. Windows ohne installiertes tzdata-Paket). Verhindert, dass
@@ -1707,8 +1731,7 @@ class ConfigManager:
             return json.load(f)
 
     def save(self, path: str, data: Any):
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        _json_sicher_schreiben(path, data)
 
     def save_config(self):   self.save(CONFIG_FILE,    self.config)
     def save_guilds(self):   self.save(GUILDS_FILE,    self.guilds)
@@ -4657,24 +4680,52 @@ class ConnectionRegistry:
             try:
                 with open(CONNECTIONS_FILE, "r", encoding="utf-8") as f:
                     raw = json.load(f)
+                if not isinstance(raw, dict):
+                    raise ValueError("kein JSON-Objekt")
+                if raw:
+                    self._letzten_stand_merken()
             except (OSError, ValueError) as e:
-                log.error(f"[CONN] {CONNECTIONS_FILE} nicht lesbar ({e}) – "
-                          f"starte mit leerer Liste.")
-                raw = {}
+                raw = self._defekte_datei_retten(e)
         self._conns = {str(sid): ServerConnection(data)
                        for sid, data in (raw or {}).items()
                        if isinstance(data, dict)}
         if not self._conns and self._migrate_from_config():
             self.save()
 
+    @staticmethod
+    def _letzten_stand_merken() -> None:
+        """Beim Start lesbare Fassung als .bak aufheben (Rueckfall fuer load)."""
+        try:
+            with open(CONNECTIONS_FILE, "r", encoding="utf-8") as f:
+                _json_sicher_schreiben(CONNECTIONS_FILE + ".bak", json.load(f))
+        except (OSError, ValueError) as e:
+            log.warning(f"[CONN] Sicherung nicht moeglich: {e}")
+
+    @staticmethod
+    def _defekte_datei_retten(grund: Exception) -> Dict[str, Any]:
+        """connections.json ist unlesbar: beiseitelegen (nie ueberschreiben) und
+        die Fassung vom letzten erfolgreichen Start nehmen."""
+        log.error(f"[CONN] {CONNECTIONS_FILE} nicht lesbar ({grund}).")
+        ziel = f"{CONNECTIONS_FILE}.defekt-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        try:
+            os.replace(CONNECTIONS_FILE, ziel)
+            log.error(f"[CONN] Defekte Datei aufgehoben als {ziel}.")
+        except OSError as e:
+            log.error(f"[CONN] Defekte Datei liess sich nicht sichern: {e}")
+        try:
+            with open(CONNECTIONS_FILE + ".bak", "r", encoding="utf-8") as f:
+                stand = json.load(f)
+            if isinstance(stand, dict) and stand:
+                _json_sicher_schreiben(CONNECTIONS_FILE, stand)
+                log.error(f"[CONN] {len(stand)} Server aus {CONNECTIONS_FILE}.bak wiederhergestellt.")
+                return stand
+        except (OSError, ValueError) as e:
+            log.error(f"[CONN] Keine brauchbare Sicherung ({e}) – starte mit leerer Liste.")
+        return {}
+
     def save(self, *, strict: bool = False) -> None:
         try:
-            target = CONNECTIONS_FILE + ".tmp" if strict else CONNECTIONS_FILE
-            with open(target, "w", encoding="utf-8") as f:
-                json.dump({sid: c.data for sid, c in self._conns.items()},
-                          f, ensure_ascii=False, indent=2)
-            if strict:
-                os.replace(target, CONNECTIONS_FILE)
+            _json_sicher_schreiben(CONNECTIONS_FILE, {sid: c.data for sid, c in self._conns.items()})
         except OSError as e:
             log.error(f"[CONN] {CONNECTIONS_FILE} nicht schreibbar: {e}")
             if strict:
@@ -9489,10 +9540,10 @@ def _subcmd_allowed(interaction: discord.Interaction, key: str) -> bool:
 async def _deny_subcmd(interaction: discord.Interaction):
     msg = _t(interaction,
              "❌ Keine Berechtigung. Dieser Befehl muss im Dashboard unter "
-             "„Permissions“ → „Subcommand Permissions“ freigegeben werden "
+             "„Berechtigungen“ → „Befehls-Berechtigungen“ freigegeben werden "
              "(oder du bist Server-Eigentümer).",
              "❌ No permission. This command must be granted in the dashboard "
-             "under „Permissions“ → „Subcommand Permissions“ "
+             "under “Permissions” → “Command permissions” "
              "(or you must be the server owner).")
     if interaction.response.is_done():
         await interaction.followup.send(msg, ephemeral=True)
@@ -30862,8 +30913,7 @@ except FileNotFoundError:
 
 
 def save_announcements():
-    with open(ANNOUNCEMENTS_FILE, "w", encoding="utf-8") as f:
-        json.dump(ann_data, f, ensure_ascii=False, indent=4)
+    _json_sicher_schreiben(ANNOUNCEMENTS_FILE, ann_data, 4)
 
 
 def _ann_eigene(conn: Optional["ServerConnection"]) -> List[Tuple[int, dict]]:
@@ -33430,7 +33480,7 @@ class EconomyDB:
             rows = self._conn.execute(
                 "SELECT x, z FROM heatmap_punkte WHERE service_id=? AND typ=? "
                 "ORDER BY created_at DESC", (str(service_id), typ)).fetchall()
-        return [(float(r["x"]), float(r["z"])) for r in rows]
+        return [(float(r["x"]), float(r["z"])) for r in rows if _pos_plausibel(r["x"], r["z"])]
 
     def heatmap_counts(self, service_id: str) -> Dict[str, int]:
         with self._lock:
@@ -37329,8 +37379,7 @@ class RentalCatalog:
         data["items"] = self.items
         data["_updated"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         try:
-            with open(self.path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            _json_sicher_schreiben(self.path, data)
             self.rebuild_index()
             return True
         except Exception as e:
@@ -37401,8 +37450,7 @@ class EventTemplateCatalog:
         data["items"] = self.items
         data["_updated"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         try:
-            with open(self.path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            _json_sicher_schreiben(self.path, data)
             self.rebuild_index()
             return True
         except Exception as e:
@@ -37556,8 +37604,7 @@ class ShopCatalog:
         data["items"]    = self.items
         data["_updated"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         try:
-            with open(self.source, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            _json_sicher_schreiben(self.source, data)
             self.rebuild_index()
             return True
         except Exception as e:
@@ -41968,20 +42015,21 @@ _EV_SAVE_MIN_INTERVAL = 15   # aber höchstens alle N Sekunden
 # ── Metadaten je Event-Typ: Label, Emoji, Farbe, Filter-Standard ──────
 #   Diese Liste speist auch das linke Filter-Panel der Karte.
 EVENT_META: Dict[str, Dict[str, Any]] = {
-    "connect":      {"label": "Verbindet",        "emoji": "🟢", "color": "#2ecc71", "default": True},
-    "disconnect":   {"label": "Trennt",           "emoji": "🔴", "color": "#e74c3c", "default": True},
-    "connecting":   {"label": "Verbindungsversuch","emoji": "🔌", "color": "#95a5a6", "default": False},
-    "kill_pvp":     {"label": "PvP-Kill",          "emoji": "☠️", "color": "#c0392b", "default": True},
-    "suicide":      {"label": "Selbstmord",        "emoji": "💀", "color": "#8e44ad", "default": True},
-    "kill_env":     {"label": "Umwelt-Tod",        "emoji": "🧟", "color": "#7f8c8d", "default": True},
-    "damage":       {"label": "Treffer / Hit",     "emoji": "🩸", "color": "#e67e22", "default": True},
-    "basebuild":    {"label": "Bau-Event",         "emoji": "🏗️", "color": "#f1c40f", "default": True},
-    "vehicle":      {"label": "Fahrzeug/Crash",    "emoji": "🚗", "color": "#16a085", "default": True},
-    "heli_crash":   {"label": "Helikopter-Absturz","emoji": "🚁", "color": "#2980b9", "default": True},
-    "train_crash":  {"label": "Zug-Unfall",        "emoji": "🚆", "color": "#34495e", "default": True},
-    "chat":         {"label": "Chat",              "emoji": "💬", "color": "#3498db", "default": False},
-    "admin_action": {"label": "Admin-Aktion",      "emoji": "🛡️", "color": "#9b59b6", "default": False},
-    "loot":         {"label": "Loot",              "emoji": "🎒", "color": "#27ae60", "default": False},
+    "connect":      {"label": "Verbindet", "label_en": "Connects",        "emoji": "🟢", "color": "#2ecc71", "default": True},
+    "disconnect":   {"label": "Trennt", "label_en": "Disconnects",           "emoji": "🔴", "color": "#e74c3c", "default": True},
+    "connecting":   {"label": "Verbindungsversuch", "label_en": "Connection attempt","emoji": "🔌", "color": "#95a5a6", "default": False},
+    "kill_pvp":     {"label": "PvP-Kill", "label_en": "PvP kill",          "emoji": "☠️", "color": "#c0392b", "default": True},
+    "suicide":      {"label": "Selbstmord", "label_en": "Suicide",        "emoji": "💀", "color": "#8e44ad", "default": True},
+    "kill_env":     {"label": "Umwelt-Tod", "label_en": "Environmental death",        "emoji": "🧟", "color": "#7f8c8d", "default": True},
+    "damage":       {"label": "Treffer / Hit", "label_en": "Hit",     "emoji": "🩸", "color": "#e67e22", "default": True},
+    "basebuild":    {"label": "Bau-Event", "label_en": "Build event",         "emoji": "🏗️", "color": "#f1c40f", "default": True},
+    "vehicle":      {"label": "Fahrzeug/Crash", "label_en": "Vehicle/crash",    "emoji": "🚗", "color": "#16a085", "default": True},
+    "heli_crash":   {"label": "Helikopter-Absturz", "label_en": "Helicopter crash","emoji": "🚁", "color": "#2980b9", "default": True},
+    "train_crash":  {"label": "Zug-Unfall", "label_en": "Train accident",        "emoji": "🚆", "color": "#34495e", "default": True},
+    "chat":         {"label": "Chat", "label_en": "Chat",              "emoji": "💬", "color": "#3498db", "default": False},
+    "admin_action": {"label": "Admin-Aktion", "label_en": "Admin action",      "emoji": "🛡️", "color": "#9b59b6", "default": False},
+    "loot":         {"label": "Loot", "label_en": "Loot",              "emoji": "🎒", "color": "#27ae60", "default": False},
+    "emote":        {"label": "Emote", "label_en": "Emote",             "emoji": "🕺", "color": "#e84393", "default": False},
 }
 
 # Welcher Spielername in einem Event trägt die (Karten-)Position?
@@ -42020,10 +42068,17 @@ def _ev_parse_pos(pos_str: Optional[str]):
     nums = _EV_POS_RE.findall(str(pos_str))
     if len(nums) >= 2:
         try:
-            return round(float(nums[0]), 1), round(float(nums[1]), 1)
+            x, z = float(nums[0]), float(nums[1])
         except ValueError:
             return None
+        return (round(x, 1), round(z, 1)) if _pos_plausibel(x, z) else None
     return None
+
+
+def _pos_plausibel(*werte: Any) -> bool:
+    """DayZ schreibt beim Trennen manchmal den groessten Float (3.4e38) als
+    Position. Alles jenseits von 100 km ist keine Kartenposition."""
+    return all(isinstance(w, (int, float)) and math.isfinite(w) and abs(w) < 100_000 for w in werte)
 
 
 # Welcher Spielername im Ereignis ist der Angreifer/Killer (Gegenstueck zu
@@ -42075,6 +42130,13 @@ def _ev_classify(ev: Dict[str, Any]) -> str:
     return t
 
 
+# Schaden ohne Angreifer: das Log nennt nur den internen Schadenstyp.
+_EV_UMWELT_SCHADEN = {
+    "FallDamageHealth": "Sturzschaden", "FallDamageShock": "Sturzschaden (Schock)",
+    "FallDamage": "Sturzschaden",
+}
+
+
 def _ev_summary(ev: Dict[str, Any], etype: str) -> str:
     """Kurzer, menschenlesbarer Text für die Event-Liste."""
     g = ev.get
@@ -42083,7 +42145,10 @@ def _ev_summary(ev: Dict[str, Any], etype: str) -> str:
         d = f" ({g('distance')} m)" if g("distance") else ""
         return f"{g('killer','?')} → {g('victim','?')}{w}{d}"
     if etype == "damage":
-        w = f" ({g('weapon')})" if g("weapon") else ""
+        umwelt = _EV_UMWELT_SCHADEN.get(str(g("attacker") or ""))
+        if umwelt:
+            return f"{g('victim','?')} · {umwelt}"
+        w = f" ({g('weapon')})" if g("weapon") and g("weapon") != "Unbekannt" else ""
         return f"{g('attacker','?')} trifft {g('victim','?')}{w}"
     if etype in ("suicide",):
         return f"{g('player','?')} hat sich selbst getötet"
@@ -42097,7 +42162,15 @@ def _ev_summary(ev: Dict[str, Any], etype: str) -> str:
     if etype == "admin_action":
         return f"{g('admin','?')}: {g('command','')}"[:180]
     if etype == "basebuild":
-        return f"{g('player','?')} · {g('item','Bau')}"
+        # Konsole haengt "at <x, y, z>" an - die Position steht schon am Ereignis.
+        item = re.sub(r"\s+at\s+<[^>]*>\s*$", "", str(g("item") or "Bau"))
+        flagge = re.match(r"Flag_(\w+?)(?:\s+on\s+\w+)?$", item)
+        if flagge and g("aktion") in ("raised", "lowered"):
+            verb = "Flagge gehisst" if g("aktion") == "raised" else "Flagge eingeholt"
+            return f"{g('player','?')} · {verb} ({flagge.group(1).replace('_', ' ')})"
+        return f"{g('player','?')} · {item}"
+    if etype == "emote":
+        return f"{g('player','?')} · Emote {_emote_label(g('emote'))}"
     if etype in ("vehicle", "heli_crash", "train_crash"):
         return str(g("raw", "Fahrzeug-Ereignis"))[:180]
     if etype == "loot":
@@ -42145,7 +42218,7 @@ def _ev_record(ev: Dict[str, Any], player_positions: Optional[Dict[str, Any]] = 
         etype = _ev_classify(ev)
         # Position bestimmen: bevorzugt aus dem Event, sonst letzte bekannte Spielerposition
         xz = _ev_parse_pos(ev.get("pos") or ev.get("position"))
-        if xz is None and player_positions:
+        if xz is None and player_positions and not ev.get("pos_ungueltig"):
             pkey = _PRIMARY_PLAYER_KEYS.get(ev.get("type", ""))
             pname = ev.get(pkey) if pkey else None
             if pname:
@@ -42236,6 +42309,9 @@ def _ev_load() -> None:
             data = json.load(f)
         with _EV_LOCK:
             for e in data.get("events", [])[-EV_MAX_EVENTS:]:
+                if "x" in e and not _pos_plausibel(e.get("x"), e.get("z")):
+                    e.pop("x", None)      # Altbestand mit 3.4e38
+                    e.pop("z", None)
                 _EV_BUF.append(e)
             _ev_next_id = max(int(data.get("next_id", 1)),
                            (_EV_BUF[-1]["id"] + 1) if _EV_BUF else 1)
@@ -43066,8 +43142,7 @@ def _audit_add(source: str, actor: str, action: str, detail: str = "",
 
 def _audit_persist() -> None:
     try:
-        with open(_AUDIT_FILE, "w", encoding="utf-8") as f:
-            json.dump(list(_audit_log), f, ensure_ascii=False, indent=1)
+        _json_sicher_schreiben(_AUDIT_FILE, list(_audit_log), 1)
     except OSError:
         pass
 
@@ -43156,7 +43231,7 @@ def _audit_label(method: str, path: str) -> str:
     if path.startswith("/api/whitelist/"):
         return "Whitelist-Eintrag entfernt"
     if path.startswith("/api/announcements/"):
-        return "Ankündigung gelöscht"
+        return "Ankündigung geändert" if method == "PUT" else "Ankündigung gelöscht"
     if path.startswith("/api/admin/servers/"):
         if method == "DELETE":
             return "Server entfernt"
@@ -44039,11 +44114,22 @@ async def api_serverfiles_write(request: web.Request) -> web.Response:
         return fehler
     voll = f"{mission.rstrip('/')}/{rel}"
     loop = asyncio.get_running_loop()
+    # Bisherige Fassung als .bak daneben legen - dieser Editor prueft den Inhalt
+    # nicht, ein Tippfehler waere sonst nicht zurueckzuholen.
+    vorher, stand = await loop.run_in_executor(None, conn.ftp.read_file_ex, voll)
+    if stand not in ("ok", "missing"):
+        return err("Die bisherige Datei konnte nicht gelesen und deshalb nicht gesichert "
+                   "werden – nichts geändert.", 502)
+    gesichert = False
+    if stand == "ok" and vorher != inhalt and not rel.lower().endswith(".bak"):
+        gesichert = await loop.run_in_executor(None, conn.ftp.write_file, voll + ".bak", vorher)
+        if not gesichert:
+            return err("Die Sicherung (.bak) konnte nicht angelegt werden – nichts geändert.", 502)
     if not await loop.run_in_executor(None, conn.ftp.write_file, voll, inhalt):
         return err("Datei konnte nicht gespeichert werden.", 502)
     _audit_add("dashboard", _audit_actor(_sess_get(request)), "Server-Datei gespeichert",
               f"{rel} · {conn.name}")
-    return ok({"gespeichert": True})
+    return ok({"gespeichert": True, "backup": (rel + ".bak") if gesichert else None})
 
 
 def _serverfiles_zip_bauen(ftp: "FTPManager", mission: str,
@@ -44051,11 +44137,19 @@ def _serverfiles_zip_bauen(ftp: "FTPManager", mission: str,
     """Laedt jede Datei per FTP und packt sie unter ihrem relativen Pfad in
     ein ZIP - laeuft im Executor, da das je Datei einen FTP-Umlauf braucht."""
     puffer = io.BytesIO()
+    fehlend: List[str] = []
     with zipfile.ZipFile(puffer, "w", zipfile.ZIP_DEFLATED) as z:
         for rel, _groesse in eintraege:
             roh = ftp.read_file_bytes(f"{mission.rstrip('/')}/{rel}")
             if roh is not None:
                 z.writestr(rel, roh)
+            else:
+                fehlend.append(rel)
+        if fehlend:
+            # Sonst saehe ein unvollstaendiges ZIP aus wie ein vollstaendiges.
+            z.writestr("_FEHLENDE_DATEIEN.txt",
+                       "Diese Dateien waren per FTP nicht lesbar und fehlen in diesem ZIP / "
+                       "These files could not be read via FTP and are missing:\n\n" + "\n".join(fehlend))
     return puffer.getvalue()
 
 
@@ -44620,7 +44714,7 @@ _DASH_PERM_CATS: Tuple[Tuple[str, str, str, Tuple[str, ...]], ...] = (
     ("whitelist", "Whitelist", "Whitelist", ("view", "create", "delete")),
     ("economy", "Economy", "Economy", ("view", "edit")),
     ("players", "Spieler", "Players", ("view", "delete")),
-    ("announce", "Ankündigungen", "Announcements", ("view", "create", "delete")),
+    ("announce", "Ankündigungen", "Announcements", ("view", "create", "edit", "delete")),
     ("server", "Server", "Server", ("view", "edit")),
     ("events", "Event Vorlagen", "Event Templates", ("view", "create", "edit", "delete")),
 )
@@ -46467,6 +46561,15 @@ def _sprache_von(discord_user: Optional[Dict[str, Any]]) -> Optional[str]:
     return wert if wert in ("de", "en") else None
 
 
+# Menuepunkt -> Schluessel im Modul Manager
+_BEREICH_MODUL = {
+    "zones": "zones", "factions": "factions", "discord_mgmt": "discord_mgmt",
+    "autotasks": "auto_tasks", "shop": "shop", "roleshop": "shop.roleshop",
+    "coupons": "shop.coupons", "tools": "tools", "permissions": "permissions.subcommands",
+    "events": "event_catalog", "backup": "backup",
+}
+
+
 async def api_get_session(request: web.Request) -> web.Response:
     sess = _sess_get(request)
     # In der Einzeldatei ist ``cfg`` immer vorhanden (Modul-Global), der frühere
@@ -46498,6 +46601,8 @@ async def api_get_session(request: web.Request) -> web.Response:
         # Seiten das Dashboard ueberhaupt oeffnet.
         "premium": _sitzung_hat_premium(sess, _conn),
         "premium_text": DASHBOARD_PREMIUM_TEXT,
+        # Stufen-Zeichen im Menue: gleich beim Laden statt erst nach dem Oeffnen.
+        "bereich_stufen": {view: _module_tier(key) for view, key in _BEREICH_MODUL.items()},
         # Fuer das Status-Abzeichen unter dem Discord-Namen: unabhaengig von
         # Premium, siehe _sitzung_hat_beta_zugriff.
         "beta": (await _sitzung_hat_beta_zugriff(sess)
@@ -46969,7 +47074,9 @@ async def api_diagnose(request: web.Request) -> web.Response:
     verlauf = [
         {"vor_sekunden": round(time.time() - e.get("zeit", 0)), "typ": e.get("typ"),
          "ergebnis": e.get("ergebnis"), "kandidaten": e.get("kandidaten"),
-         "feed_typ": e.get("feed_typ"), "channel_id": e.get("channel"), "guild": e.get("guild")}
+         "feed_typ": e.get("feed_typ"), "channel_id": e.get("channel"), "guild": e.get("guild"),
+         "guild_name": getattr(bot.get_guild(int(e["guild"])), "name", None)
+         if bot is not None and str(e.get("guild") or "").isdigit() else None}
         for e in reversed(list(conn.dispatch_verlauf))
     ]
 
@@ -46982,6 +47089,7 @@ async def api_diagnose(request: web.Request) -> web.Response:
             "log_verzeichnis": conn.get("ftp_log_dir") or None,
         },
         "guild_id": str(conn.guild_id) if conn.guild_id else None,
+        "guild_anzahl": len(conn.guild_ids),
         "log_datei": {
             "pfad": state.get("file"),
             "offset": state.get("offset"),
@@ -59913,6 +60021,71 @@ async def list_announcements(request: web.Request) -> web.Response:
     return ok({"announcements": eigen})
 
 
+def _ann_pruefen(conn: ServerConnection, data: Dict[str, Any]
+                 ) -> Tuple[Optional[Dict[str, Any]], Optional[web.Response]]:
+    """Felder einer Ankündigung prüfen (Anlegen und Bearbeiten) → (werte, fehler)."""
+    day = str(data.get("day", "")).strip().lower()
+    time_ = str(data.get("time", "")).strip()
+    message = str(data.get("message", "")).strip()
+    repeat = str(data.get("repeat", "weekly")).strip().lower()
+    channel_id = data.get("channel_id")
+
+    if day not in _DAYS:
+        return None, err("day muss einer von monday…sunday sein.")
+    if not _DASH_TIME_RE.match(time_):
+        return None, err("time muss HH:MM sein.")
+    if not message:
+        return None, err("Nachricht fehlt.")
+    if repeat not in _REPEATS:
+        return None, err("repeat muss weekly, biweekly, triweekly oder monthly sein.")
+    if not channel_id:
+        return None, err("channel_id fehlt.")
+    try:
+        kanal = int(channel_id)
+    except (TypeError, ValueError):
+        return None, err("Ungültige Channel-ID.")
+    # Der Zielchannel muss in der Guild DIESES Servers liegen. Ohne die
+    # Pruefung liess sich mit einer fremden Channel-ID eine wiederkehrende
+    # Ankuendigung im Discord eines anderen Kunden einplanen.
+    if conn.guild_id is None:
+        return None, err("Für diesen Server ist noch kein Discord-Server zugeordnet – "
+                   "der Bot-Betreiber schaltet ihn frei.", 409)
+    fehler = _kanal_gehoert_guilds(conn.guild_ids, kanal)
+    if fehler is not None:
+        return None, fehler
+    return {"day": day, "time": time_, "message": message,
+            "channel_id": kanal, "repeat": repeat}, None
+
+
+async def update_announcement(request: web.Request) -> web.Response:
+    """Ankündigung ändern – Bild, letzter Versand und Server bleiben erhalten."""
+    conn, denied = _session_conn(request)
+    if denied is not None:
+        return denied
+    denied = await _dash_gate(request, conn, "announce", "edit")
+    if denied is not None:
+        return denied
+    eigen, denied = _ann_visible(request)
+    if denied is not None:
+        return denied
+    try:
+        idx = int(request.match_info["index"])
+    except ValueError:
+        return err("Ungültiger Index.")
+    if idx not in [a["index"] for a in eigen]:
+        return err("Ankündigung nicht gefunden.", 404)
+    denied = _dash_rate_limited(request, "announce.edit", 5)
+    if denied is not None:
+        return denied
+    werte, fehler = _ann_pruefen(conn, await body(request))
+    if fehler is not None:
+        return fehler
+    ann = _data()["announcements"][idx]
+    ann.update(werte)
+    save_announcements()
+    return ok({"index": idx, **ann})
+
+
 async def create_announcement(request: web.Request) -> web.Response:
     conn, denied = _session_conn(request)
     if denied is not None:
@@ -59925,39 +60098,10 @@ async def create_announcement(request: web.Request) -> web.Response:
         return denied
     d = _data()
     data = await body(request)
-    day = str(data.get("day", "")).strip().lower()
-    time_ = str(data.get("time", "")).strip()
-    message = str(data.get("message", "")).strip()
-    repeat = str(data.get("repeat", "weekly")).strip().lower()
-    channel_id = data.get("channel_id")
-
-    if day not in _DAYS:
-        return err("day muss einer von monday…sunday sein.")
-    if not _DASH_TIME_RE.match(time_):
-        return err("time muss HH:MM sein.")
-    if not message:
-        return err("Nachricht fehlt.")
-    if repeat not in _REPEATS:
-        return err("repeat muss weekly, biweekly, triweekly oder monthly sein.")
-    if not channel_id:
-        return err("channel_id fehlt.")
-    try:
-        kanal = int(channel_id)
-    except (TypeError, ValueError):
-        return err("Ungültige Channel-ID.")
-    # Der Zielchannel muss in der Guild DIESES Servers liegen. Ohne die
-    # Pruefung liess sich mit einer fremden Channel-ID eine wiederkehrende
-    # Ankuendigung im Discord eines anderen Kunden einplanen.
-    if conn.guild_id is None:
-        return err("Für diesen Server ist noch kein Discord-Server zugeordnet – "
-                   "der Bot-Betreiber schaltet ihn frei.", 409)
-    fehler = _kanal_gehoert_guilds(conn.guild_ids, kanal)
+    werte, fehler = _ann_pruefen(conn, data)
     if fehler is not None:
         return fehler
-
-    ann = {"day": day, "time": time_, "message": message,
-           "channel_id": kanal, "repeat": repeat, "last_sent": None,
-           "service_id": conn.service_id}
+    ann = {**werte, "last_sent": None, "service_id": conn.service_id}
     d["announcements"].append(ann)
     save = save_announcements
     if callable(save):
@@ -60961,6 +61105,13 @@ async def _dash_static(request: web.Request) -> web.Response:
     return _asset_response(prefix + tail, request=request)
 
 
+async def _schutz_header(_request: web.Request, response: web.StreamResponse) -> None:
+    """Fuer jede Antwort: kein Einbetten in fremde Seiten, kein Typ-Raten."""
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+
+
 def build_app() -> web.Application:
     # 8 MB statt aiohttps Vorgabe von 1 MB: ein vollstaendiger Katalog aus der
     # types.xml (~1700 Items) liegt als eingerueckte Importdatei darueber. Ohne
@@ -60968,6 +61119,7 @@ def build_app() -> web.Application:
     # Import meldete faelschlich "keine Item-Liste".
     app = web.Application(middlewares=[_dash_auth_middleware],
                           client_max_size=8 * 1024 * 1024)
+    app.on_response_prepare.append(_schutz_header)
     r = app.router
 
     # ── Seite & Statisches ──
@@ -61358,6 +61510,7 @@ def build_app() -> web.Application:
     # ── Extras: Ankündigungen ──
     r.add_get("/api/announcements", list_announcements)
     r.add_post("/api/announcements", create_announcement)
+    r.add_put("/api/announcements/{index}", update_announcement)
     r.add_delete("/api/announcements/{index}", delete_announcement)
 
     # ── Extras: Server-Steuerung ──
@@ -61946,6 +62099,7 @@ async def stop_dashboard() -> None:
 # neue Fassung ersetzt werden (siehe _extract_assets).
 _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
     "index.html": (
+        "ee59a45a226efb5939f7f1520c7ed7858ce97f4a088189aed9f770f12cfd78ef",
         "331ab21f9ae834c3bd33a4781197f08cc6fc854dc20f754a8a3a6aeec18b98a8",
         "830fc5155fe892d5d1325b0d896965aa0b1f3c5ed6a3486e9c927dc9e47064f0",
         "3d5e4db5428a79589b9343dc91742cd457f45776c441581c28ecbb9a9b3450f2",
@@ -61987,6 +62141,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "7669dcb4c7cef2b712482e6d94f94e4a3498a23f60d9bc68d046728b9b420267",
     ),
     "styles.css": (
+        "6d1149b018811dbe7575d015e75f0d490ce8bf9b2b5ba2934af91abe0f0f6579",
         "854cd5c0116ef9230d2534c486b88c6dff38df66194defb0c429309ea4add035",
         "0dcb70fa1bee603d45b9b0dca4a0b8437f1b7ae65182c15d242f9eb625a3cfee",
         "f68b843465b48dbe4d294a2f319a1c391eb1b43eed1fea7db39a916c1c1ad804",
@@ -62048,6 +62203,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "3e8f3446b769d3d35f95bf691ffdf82beebbaff95872170c285fb2869780f93f",
     ),
     "app.js": (
+        "414ce43ff15bcfac33b250162ae2fb06266f3b7a9d718ffcde7cb117e948976a",
         "df2cf11148a28015618bc736087f6d1330bf9b326b39b56e1cf64eb8895d571c",
         "bbffe58380f061fc4c8db16114c0d531174f974a2f3e07d8148ba123d8103b83",
         "2d7c460099f2c20e50d9b4b075f4a4f4c075237bc77ead8adce3ddc324f9e231",

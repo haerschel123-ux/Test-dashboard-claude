@@ -731,7 +731,39 @@ class DayZLogParser:
         self._playerlist_gesehen = set()
         self._playerlist_pending = {}
 
+    _POS_IRGENDEINE = re.compile(r'(\s*(?:at\s+)?pos\s*=\s*)<([\d., \-]+)>', re.IGNORECASE)
+    _KOPFZEILE = re.compile(r'^(?:[\d:]+\s*\|\s*)?AdminLog started on\b', re.IGNORECASE)
+
+    @classmethod
+    def _unmoegliche_pos_entfernen(cls, line: str):
+        """Beim Trennen schreibt DayZ manchmal den groessten Float (3.4e38) als
+        Position. So eine Angabe wird entfernt, als haette die Zeile keine -
+        damit bekommt sie weder Karte noch Heatmap, Zonen oder Discord-Links zu
+        sehen. Gibt (Zeile, etwas entfernt?) zurueck."""
+        weg = False
+
+        def pruefen(m):
+            nonlocal weg
+            try:
+                zu_gross = any(abs(float(z)) >= 100_000 for z in m.group(2).split(",") if z.strip())
+            except ValueError:
+                zu_gross = False
+            weg = weg or zu_gross
+            return "" if zu_gross else m.group(0)
+        return cls._POS_IRGENDEINE.sub(pruefen, line), weg
+
     def parse_line(self, line: str):
+        original = line.strip()
+        if self._KOPFZEILE.match(original):
+            return None                 # bekannter Dateikopf, kein Ereignis
+        bereinigt, weg = self._unmoegliche_pos_entfernen(original)
+        ev = self._parse_line(bereinigt)
+        if ev and weg:
+            ev["raw"] = original
+            ev["pos_ungueltig"] = True
+        return ev
+
+    def _parse_line(self, line: str):
         line = line.strip()
         if not line:
             return None
