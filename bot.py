@@ -47,6 +47,7 @@ import zlib
 import secrets
 import mimetypes
 mimetypes.add_type("image/avif", ".avif")
+mimetypes.add_type("font/woff2", ".woff2")
 import hashlib
 import hmac
 import ssl
@@ -58,12 +59,13 @@ from decimal import Decimal, ROUND_HALF_UP
 from collections import deque
 import collections
 import itertools
+import difflib
 import unicodedata
 from collections.abc import Sequence
 from datetime import datetime, timezone, timedelta, date
 from typing import Optional, Dict, List, Tuple, Any, Deque, Set, Iterable, Union
 from zoneinfo import ZoneInfo
-from embedded_assets import _EMBEDDED_ASSETS  # riesiges Dict-Literal ausgelagert (siehe dortige Docstring)
+from embedded_assets import _EMBEDDED_ASSETS, _FEED_SYMBOLE  # riesiges Dict-Literal ausgelagert (siehe dortige Docstring)
 
 # Pillow: NUR für /faction map (Kartenbild mit Online-Mitgliedern). Bewusst
 # optional statt hart importiert – ohne das Paket soll der ganze Bot weiter
@@ -243,6 +245,7 @@ LOG_STATE_FILE    = "log_state.json"
 WHITELIST_REQ_FILE = "whitelist_requests.json"
 CONSENT_FILE      = "consent.json"
 SPRACHE_FILE      = "sprache.json"
+DESIGN_FILE       = "design.json"      # Aussehen des Dashboards je Discord-Konto
 STRIPE_TICKETS_FILE = "stripe_tickets.json"
 STRIPE_SUBS_FILE = "stripe_subscriptions.json"
 
@@ -1673,6 +1676,7 @@ class ConfigManager:
         self.whitelist_reqs: Dict = {}
         self.consent: Dict = {}
         self.sprache: Dict = {}
+        self.design: Dict = {}
         self.stripe_tickets: Dict = {}
         self.stripe_subscriptions: Dict = {}
 
@@ -1685,6 +1689,7 @@ class ConfigManager:
         self.whitelist_reqs = self._load_or_create(WHITELIST_REQ_FILE, {})
         self.consent = self._load_or_create(CONSENT_FILE, {})
         self.sprache = self._load_or_create(SPRACHE_FILE, {})
+        self.design = self._load_or_create(DESIGN_FILE, {})
         self.stripe_tickets = self._load_or_create(STRIPE_TICKETS_FILE, {})
         self.stripe_subscriptions = self._load_or_create(STRIPE_SUBS_FILE, {})
         # Fehlende neue Felder (Shop/Economy/Casino) in bestehende config.json ergänzen
@@ -3502,6 +3507,125 @@ def _feed_anwenden(e: discord.Embed,
 
 
 # ══════════════════════════════════════════════════════════════
+#  EIGENE SYMBOLE IN DEN FEEDS
+#
+#  Dieselben Linien-Symbole wie im Dashboard statt der Standard-Emojis. Discord erlaubt jeder Anwendung bis zu 2000
+#  eigene Emojis, die sie ohne zusätzliche Berechtigung in jedem Server benutzen darf. Der Bot lädt sie einmalig hoch
+#  (_symbole_laden, beim Start im Hintergrund) und ersetzt sie erst beim Versenden (_mit_symbolen). Solange ein Symbol
+#  nicht bereitsteht, bleibt genau dort das bisherige Emoji stehen - ein Feed fällt deswegen nie aus.
+#  Texte, die Betreiber oder Spieler getippt haben (Sprüche, Chat, Notizen), bleiben unverändert.
+# ══════════════════════════════════════════════════════════════
+_SYMBOL_PRAEFIX = "bk_"                 # Name bei Discord: bk_<symbol>. Neue Zeichnungen = neues Präfix.
+_SYMBOL_EMOJI: Dict[str, str] = {
+    "⚠": "warn", "✅": "check", "❌": "x", "⏭": "weiter", "🏚": "ruine", "🛠": "tool", "⏳": "sanduhr", "🔄": "re",
+    "🚨": "warn", "🔎": "search", "🔨": "ban", "📦": "objekt", "🚗": "auto", "💸": "geld", "🎭": "badge", "🛒": "cart",
+    "🎡": "rad", "🏷": "tag", "👛": "beutel", "🏦": "bank", "💰": "coin", "📍": "pin", "📡": "feed", "🗺": "map",
+    "👥": "users", "🎮": "spiel", "⏱": "clock", "🕐": "clock", "⏰": "clock", "🧪": "flask", "🔗": "nodes", "📢": "horn",
+    "🎯": "visier", "☠": "aim", "💀": "skull", "🩸": "tropfen", "🛡": "zone", "🏗": "build", "🏃": "rennen", "😡": "wut",
+    "🔥": "pokal", "♻": "re", "😵": "liegen", "🙂": "auge", "🚁": "heli", "⏹": "power", "💾": "disk", "🔧": "tool",
+    "💬": "nachricht", "📣": "horn", "🚙": "auto", "📻": "funk", "🎁": "geschenk", "🏆": "pokal", "📄": "log",
+    "🟢": "punkt", "🌍": "globe", "🔒": "lock", "🔌": "stecker", "🧟": "hand", "🚩": "flag",
+}
+# Feed -> Symbol, wie auf der Feeds-Seite (app.js: FEED_ICO).
+_FEED_SYMBOL: Dict[str, str] = {
+    "kill": "aim", "long_range_kill": "visier", "suicide_death": "skull", "zombie_death": "hand",
+    "wolf_death": "pfote", "bear_death": "kralle", "fall_death": "fall", "fire_death": "feuer",
+    "explosion_death": "funke", "trap_death": "falle", "barbed_wire_death": "draht", "vehicle_death": "auto",
+    "bleed_out_death": "tropfen", "unknown_death": "frage", "player_hit": "blitz", "animal_hit": "pfote",
+    "trap_hit": "falle", "fire_hit": "feuer", "explosion_hit": "funke", "fall_damage_hit": "fall",
+    "vehicle_hit": "auto", "barbed_wire_hit": "draht", "connect": "in", "disconnect": "out",
+    "connection_attempt": "stecker", "unconscious": "liegen", "conscious": "auge", "emote": "tanz",
+    "build": "build", "dismantle": "hammer", "place": "objekt", "pack": "rucksack", "fold": "falten",
+    "repair": "tool", "mount": "plus", "unmount": "minus", "bury": "vergraben", "unbury": "ausgraben",
+    "flag_raise": "flag", "flag_lower": "flagunten", "combat_log": "rennen", "rage_quit": "wut",
+    "killstreak": "pokal", "admin_action": "zone", "shop_log": "cart", "economy_log": "coin", "restart": "clock",
+    "server_restart": "re", "adm_download": "laden", "rpt_download": "log", "alt_account": "doppelt",
+    "abandoned_bases": "ruine", "ce_events": "heli",
+}
+_SYMBOL_IDS: Dict[str, int] = {}        # Symbol -> Emoji-ID bei Discord (leer = noch nicht geladen)
+_SYMBOL_RE = re.compile("(" + "|".join(sorted(map(re.escape, _SYMBOL_EMOJI), key=len, reverse=True)) + ")\ufe0f?")
+_TITEL_VORN_RE = re.compile(r"^(?:[\u2190-\u2194]\s*•|[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\u23E9-\u23FF]\ufe0f?)\s*")
+
+
+def _symbol(name: Optional[str]) -> Optional[str]:
+    """Discord-Schreibweise eines Symbols oder None, solange es nicht bereitsteht."""
+    emoji_id = _SYMBOL_IDS.get(name or "")
+    return f"<:{_SYMBOL_PRAEFIX}{name}:{emoji_id}>" if emoji_id else None
+
+
+def _symbole_im_text(text: str, grenze: int) -> str:
+    """Bekannte Emojis durch die eigenen Symbole ersetzen. Würde Discords Längengrenze gerissen, bleibt der Text."""
+    neu = _SYMBOL_RE.sub(lambda m: _symbol(_SYMBOL_EMOJI[m.group(1)]) or m.group(0), text)
+    return neu if len(neu) <= grenze else text
+
+
+def _mit_symbolen(embed: discord.Embed, feed_key: Optional[str] = None) -> discord.Embed:
+    """Kopie des Embeds mit eigenen Symbolen in Titel, Feldnamen, am Anfang von Feldwerten und in der Fußzeile.
+    ``feed_key`` (nur Ereignis-Feeds): der Titel bekommt das Symbol dieses Feeds. Scheitert etwas, geht das Original raus."""
+    if not _SYMBOL_IDS:
+        return embed
+    try:
+        e = embed.copy()
+        if e.title:
+            eigenes = _symbol(_FEED_SYMBOL.get(feed_key or ""))
+            titel = f"{eigenes} {_TITEL_VORN_RE.sub('', e.title)}" if eigenes else e.title
+            titel = _symbole_im_text(titel, 256)
+            if len(titel) <= 256:
+                e.title = titel
+        for i, feld in enumerate(list(e.fields)):
+            wert = str(feld.value or "")
+            vorn = _SYMBOL_RE.match(wert)
+            if vorn:
+                wert = _symbole_im_text(vorn.group(0), 200) + wert[vorn.end():]
+            e.set_field_at(i, name=_symbole_im_text(str(feld.name or ""), 256),
+                           value=wert if len(wert) <= 1024 else feld.value, inline=feld.inline)
+        # Die Fußzeile zeigt bei Discord keine eigenen Emojis im Text, wohl aber ein kleines Bild davor.
+        fuss = e.footer.text or ""
+        uhr = _SYMBOL_IDS.get("clock")
+        if uhr and fuss.startswith("🕐") and not e.footer.icon_url:
+            e.set_footer(text=fuss[1:].strip(), icon_url=f"https://cdn.discordapp.com/emojis/{uhr}.png?size=64")
+        # Discord lehnt Embeds über 6000 Zeichen ganz ab.
+        return e if len(e) <= 6000 else embed
+    except Exception:  # noqa: BLE001 – Verzierung darf den Versand nie kippen
+        return embed
+
+
+async def _symbole_laden(client: Any) -> int:
+    """Fehlende Symbole als Emojis der Anwendung hochladen und alle IDs merken. Bereits vorhandene werden nur gelesen -
+    nach dem ersten Start ist das eine einzige Abfrage. Rückgabe: Anzahl nutzbarer Symbole."""
+    app_id = client.application_id or client.user.id
+    route = discord.http.Route
+    antwort = await client.http.request(route("GET", "/applications/{application_id}/emojis", application_id=app_id))
+    da = {str(x.get("name")): int(x["id"]) for x in (antwort or {}).get("items", []) if x.get("id")}
+    neu = 0
+    for name, daten in _FEED_SYMBOLE.items():
+        voll = _SYMBOL_PRAEFIX + name
+        if voll not in da:
+            try:
+                x = await client.http.request(
+                    route("POST", "/applications/{application_id}/emojis", application_id=app_id),
+                    json={"name": voll, "image": "data:image/png;base64," + daten})
+                da[voll] = int(x["id"])
+                neu += 1
+                await asyncio.sleep(0.5)        # Emoji-Routen haben bei Discord eigene, knappe Grenzen
+            except discord.HTTPException as ex:
+                log.warning(f"[SYMBOLE] {voll} nicht hochgeladen: {ex}")
+                if ex.status in (401, 403):
+                    break
+                continue
+        _SYMBOL_IDS[name] = da[voll]
+    log.info(f"[SYMBOLE] {len(_SYMBOL_IDS)}/{len(_FEED_SYMBOLE)} eigene Feed-Symbole bereit ({neu} neu hochgeladen).")
+    return len(_SYMBOL_IDS)
+
+
+async def _symbole_starten(client: Any) -> None:
+    try:
+        await _symbole_laden(client)
+    except Exception as ex:  # noqa: BLE001 – ohne Symbole posten die Feeds wie bisher
+        log.warning(f"[SYMBOLE] Eigene Feed-Symbole nicht verfügbar, es bleiben die normalen Emojis: {ex}")
+
+
+# ══════════════════════════════════════════════════════════════
 #  SPRÜCHE – einstellbare Zufallssätze je Feed (Vorbild: Vigil Killfeed)
 #
 #  Jeder Feed-Typ mit einem Beschreibungssatz hat hier seine Standard-Zeilen
@@ -3771,6 +3895,242 @@ _SPRUECHE_BOT: Dict[str, Dict[str, Dict[str, Any]]] = {
 }
 
 
+# ── Weitere Platzhalter je Feed ─────────────────────────────────────────────
+# "platzhalter" sind die Namen, die schon die Standard-Zeilen benutzen. "mehr" sind alle übrigen Angaben, die das
+# Ereignis (oder der Server) tatsächlich liefert. "wichtig" steht NUR im Satz und in keinem Feld darunter - fehlt so
+# ein Name in einer eigenen Zeile, weist der Editor darauf hin.
+_SPRUCH_IMMER = ["time", "server", "map"]
+_SPRUCH_ORT = ["location", "coords", "map_link"]
+_SPRUCH_ORT_NAMEN = frozenset(_SPRUCH_ORT + ["killer_location", "killer_coords", "attacker_location", "attacker_coords"])
+_SPRUCH_STEHT_IM_FELD = frozenset({"weapon", "distance", "damage", "bodypart", "cause"})
+
+
+def _spruch_mehr_ergaenzen() -> None:
+    for feed_key, satz in _SPRUECHE.items():
+        namen = satz["platzhalter"]
+        if "attacker" in namen:
+            mehr = ["victim_id"] + (["attacker_id", "attacker_location", "attacker_coords"]
+                                    if feed_key == "player_hit" else ["ammo"]) + _SPRUCH_ORT
+        elif "admin" in namen:
+            mehr = ["command", "admin_id"]
+        elif feed_key in ("kill", "long_range_kill"):
+            mehr = ["killer_id", "victim_id"] + _SPRUCH_ORT + ["killer_location", "killer_coords"]
+        else:
+            mehr = (["item"] if feed_key == "emote" else []) + ["player_id"] + _SPRUCH_ORT
+        satz["mehr"] = mehr + _SPRUCH_IMMER
+        satz["wichtig"] = [n for n in namen if n not in _SPRUCH_STEHT_IM_FELD
+                           and not (n == "object" and feed_key.startswith("flag_"))]
+    for unterkey, mehr in (("kauf", ["preis", "ort", "coords", "map_link", "nummer"]),
+                           ("miete", ["preis", "ort", "coords", "map_link", "nummer"])):
+        _SPRUECHE_BOT["shop_log"][unterkey]["mehr"] = mehr + _SPRUCH_IMMER
+    _SPRUECHE_BOT["economy_log"]["rad"]["mehr"] = list(_SPRUCH_IMMER)
+    for unter in _SPRUECHE_BOT.values():
+        for satz in unter.values():
+            satz["wichtig"] = list(satz["platzhalter"])
+
+
+_spruch_mehr_ergaenzen()
+
+
+# Andere Schreibweisen desselben Namens (deutsch, englisch, umgangssprachlich). Welcher Name daraus wird, entscheidet
+# der Feed: {gegenstand} ist beim Bauen {object}, beim Shop-Kauf {item}.
+_SPRUCH_GLEICH: Tuple[Tuple[str, ...], ...] = (
+    ("killer", "killer_name", "moerder", "taeter", "toeter", "schuetze"),
+    ("victim", "victim_name", "opfer", "opfer_name"),
+    ("weapon", "waffe", "gun"),
+    ("distance", "distanz", "entfernung", "reichweite", "meter", "range"),
+    ("player", "player_name", "spieler", "spielername", "spieler_name", "name", "nutzer", "user"),
+    ("cause", "ursache", "todesursache", "grund", "reason"),
+    ("attacker", "attacker_name", "angreifer"),
+    ("damage", "schaden", "dmg", "hp"),
+    ("bodypart", "body_part", "koerperteil", "trefferzone", "hit_zone"),
+    ("sekunden", "seconds", "sek", "secs"),
+    ("gegner", "opponent", "enemy"),
+    ("streak", "serie", "killstreak", "kills"),
+    ("admin", "admin_name"),
+    ("object", "item", "objekt", "gegenstand", "bauteil"),
+    ("emote", "geste", "animation"),
+    ("menge", "amount", "anzahl", "quantity", "betrag"),
+    ("neustarts", "restarts"),
+    ("gewinn", "prize", "reward"),
+    ("inhalt", "content"),
+    ("preis", "price", "kosten", "cost"),
+    ("nummer", "number", "nr"),
+    ("time", "zeit", "uhrzeit", "timestamp"),
+    ("server", "servername", "server_name"),
+    ("map", "karte", "map_name"),
+    ("location", "ort", "standort", "position", "pos", "stadt", "place", "near"),
+    ("coords", "koordinaten", "coordinates", "coord", "xyz"),
+    ("map_link", "karten_link", "kartenlink", "link"),
+    ("killer_location", "killer_ort", "killer_standort", "killer_position"),
+    ("killer_coords", "killer_koordinaten"),
+    ("attacker_location", "angreifer_ort", "angreifer_standort", "attacker_position"),
+    ("attacker_coords", "angreifer_koordinaten"),
+    ("killer_id",), ("victim_id", "opfer_id"), ("attacker_id", "angreifer_id"), ("admin_id",),
+    ("player_id", "spieler_id", "steam_id", "steamid", "id"),
+    ("command", "befehl", "cmd"),
+    ("ammo", "munition"),
+)
+_SPRUCH_KLAMMER_RE = re.compile(r"\{([^{}]{1,40})\}")
+# "{killer hat" oder "{killer) hat": die schließende Klammer fehlt oder ist falsch.
+_SPRUCH_OFFEN_RE = re.compile(r"\{\s*([^\W\d]+)(?:\s*[)\]>])?(?![^{}]*\})")
+
+
+def _spruch_norm(name: str) -> str:
+    n = name.strip().lower()
+    for a, b in (("ä", "ae"), ("ö", "oe"), ("ü", "ue"), ("ß", "ss")):
+        n = n.replace(a, b)
+    return re.sub(r"[\s\-_.]+", "_", n).strip("_")
+
+
+def _spruch_schreibweisen(erlaubt: Iterable[str]) -> Dict[str, str]:
+    """{Schreibweise: gültiger Name} für die Namen EINES Feeds. Ein echter Name gewinnt immer gegen eine Umschreibung."""
+    namen = list(erlaubt)
+    aus: Dict[str, str] = {}
+    for gruppe in _SPRUCH_GLEICH:
+        ziel = next((n for n in namen if n in gruppe), None)
+        if ziel:
+            for wort in gruppe:
+                aus.setdefault(wort, ziel)
+    aus.update({n: n for n in namen})
+    return aus
+
+
+def _spruch_name_finden(roh: str, schreibweisen: Dict[str, str], raten: bool = True) -> Optional[str]:
+    """Der gemeinte Platzhalter-Name oder None. Mit ``raten`` werden auch Tippfehler erkannt ({kiler} -> killer) -
+    aber nur, wenn alle ähnlichen Schreibweisen denselben Namen meinen."""
+    name = _spruch_norm(roh)
+    if name in schreibweisen:
+        return schreibweisen[name]
+    ohne = {k.replace("_", ""): v for k, v in schreibweisen.items()}
+    if name.replace("_", "") in ohne:
+        return ohne[name.replace("_", "")]
+    if not raten or len(name) < 4:
+        return None
+    nah = difflib.get_close_matches(name, list(schreibweisen), n=3, cutoff=0.8)
+    if not nah:
+        return None
+    beste = difflib.SequenceMatcher(None, nah[0], name).ratio()
+    ziele = {schreibweisen[k] for k in nah
+             if difflib.SequenceMatcher(None, k, name).ratio() >= beste - 0.02}
+    return ziele.pop() if len(ziele) == 1 else None
+
+
+def _spruch_zeile_berichtigen(zeile: str, erlaubt: Iterable[str]) -> Tuple[str, List[str]]:
+    """(berichtigte Zeile, Liste der nicht deutbaren Platzhalter). Falsch geschriebene Namen, andere Schreibweisen und
+    vergessene schließende Klammern werden auf den gültigen Namen gebracht."""
+    schreibweisen = _spruch_schreibweisen(erlaubt)
+    unbekannt: List[str] = []
+
+    def offen(m: "re.Match[str]") -> str:
+        ziel = _spruch_name_finden(m.group(1), schreibweisen, raten=False)
+        return "{" + ziel + "}" if ziel else m.group(0)
+
+    def ganz(m: "re.Match[str]") -> str:
+        ziel = _spruch_name_finden(m.group(1), schreibweisen)
+        if ziel is None:
+            unbekannt.append(m.group(0))
+            return m.group(0)
+        return "{" + ziel + "}"
+    return _SPRUCH_KLAMMER_RE.sub(ganz, _SPRUCH_OFFEN_RE.sub(offen, zeile)), unbekannt
+
+
+def _spruch_namen_pruefen(zeilen: List[str], erlaubt: Iterable[str],
+                          bisher: Any = None) -> Union[List[str], str]:
+    """Beim Speichern: berichtigte Zeilen oder eine Fehlermeldung (str) mit dem falschen Namen. Zeilen, die genau so
+    schon gespeichert waren, lehnt das nicht ab - sonst ließe sich ein alter Feed nicht mehr ändern."""
+    namen = list(erlaubt)
+    alt = set(z for z in bisher if isinstance(z, str)) if isinstance(bisher, list) else set()
+    aus: List[str] = []
+    for zeile in zeilen:
+        neu, unbekannt = _spruch_zeile_berichtigen(zeile, namen)
+        if unbekannt and zeile not in alt:
+            return (f"Unbekannter Platzhalter {unbekannt[0]}. Verfügbar sind: "
+                    + ", ".join("{" + n + "}" for n in namen))
+        aus.append(neu if len(neu) <= _SPRUECHE_MAX_LAENGE else zeile)
+    return aus
+
+
+def _spruch_auswaehlen(eigene: List[str], standard: List[str], werte: Dict[str, Optional[str]], sprache: str,
+                       gesperrt: Iterable[str] = ()) -> Optional[str]:
+    """Eine Zeile wählen und füllen, sodass keine Angabe verloren geht: Zeilen mit unbekanntem Namen oder gesperrter
+    Angabe (Ort bei ausgeschalteter Location) werden übergangen, Zeilen mit fehlendem Wert nur genommen, wenn keine
+    andere passt. Bleibt keine eigene übrig, gilt der Standard. None = nichts Passendes."""
+    sperre = set(gesperrt)
+    for vorrat in (eigene, standard):
+        brauchbar: List[str] = []
+        voll: List[str] = []
+        for zeile in vorrat:
+            neu, unbekannt = _spruch_zeile_berichtigen(zeile, werte)
+            namen = {m.group(1) for m in _SPRUCH_MUSTER_RE.finditer(neu)}
+            if unbekannt or namen & sperre:
+                continue
+            brauchbar.append(neu)
+            if all(werte.get(n) not in (None, "") for n in namen):
+                voll.append(neu)
+        if voll or brauchbar:
+            fehlt = _tx(sprache, "unbekannt", "unknown")
+            return _spruch_einsetzen(random.choice(voll or brauchbar),
+                                     {k: (v if v not in (None, "") else fehlt) for k, v in werte.items()})
+    return None
+
+
+def _spruch_ort_werte(pos_str: Optional[str], sprache: str, conn: Optional["ServerConnection"],
+                      praefix: str = "") -> Dict[str, Optional[str]]:
+    """location/coords/map_link aus 'Ost, Nord, Höhe'. Ohne Position None."""
+    aus: Dict[str, Optional[str]] = {praefix + "location": None, praefix + "coords": None}
+    if not praefix:
+        aus["map_link"] = None
+    try:
+        teile = [float(t) for t in str(pos_str or "").split(",")]
+        x, y = teile[0], teile[1]
+    except (ValueError, IndexError):
+        return aus
+    karte = _aktuelle_karte(conn)
+    coords = f"{x:.0f} / {y:.0f}"
+    aus[praefix + "coords"] = coords
+    aus[praefix + "location"] = _nearest_location(x, y, karte) or coords
+    if not praefix:
+        hoehe = teile[2] if len(teile) > 2 else 0.0
+        aus["map_link"] = f"[{_tx(sprache, 'Karte', 'Map')}]({_karten_link(x, y, karte, hoehe, conn)})"
+    return aus
+
+
+def _spruch_server_werte(conn: Optional["ServerConnection"], zeit: Optional[str] = None) -> Dict[str, Optional[str]]:
+    return {"time": zeit or None, "server": (str(getattr(conn, "name", "") or "") or None),
+            "map": (_aktuelle_karte(conn) if conn is not None else None)}
+
+
+def _spruch_mehr_werte(ev: Dict[str, Any], sprache: str, positions: Optional[Dict[str, Dict]] = None,
+                       conn: Optional["ServerConnection"] = None) -> Dict[str, Optional[str]]:
+    """Die Zusatz-Platzhalter ("mehr") eines Ereignisses. None = der Log nennt es nicht. Location Privacy gilt wie bei
+    den Standort-Feldern des Embeds."""
+    conn = conn if conn is not None else _AKTUELLER_SERVER.get()
+
+    def pos_von(name: Any, eigene: Optional[str]) -> Optional[str]:
+        if _position_privat(conn, str(name or "")):
+            return None
+        return eigene or (positions or {}).get(str(name or ""), {}).get("position")
+
+    def text(schluessel: str) -> Optional[str]:
+        wert = ev.get(schluessel)
+        return str(wert) if wert not in (None, "", "Unbekannt", "?") else None
+
+    aus = _spruch_server_werte(conn, text("timestamp"))
+    t = ev.get("type")
+    haupt = ev.get("victim") if t in ("kill_pvp", "damage") else ev.get("player")
+    aus.update(_spruch_ort_werte(pos_von(haupt, ev.get("position")), sprache, conn))
+    if t == "kill_pvp":
+        aus.update(_spruch_ort_werte(pos_von(ev.get("killer"), ev.get("killer_position")), sprache, conn, "killer_"))
+    elif t == "damage":
+        aus.update(_spruch_ort_werte(pos_von(ev.get("attacker"), ev.get("attacker_position")), sprache, conn, "attacker_"))
+    for schluessel in ("killer_id", "victim_id", "attacker_id", "player_id", "admin_id", "command", "ammo"):
+        aus[schluessel] = text(schluessel)
+    if t == "emote":
+        aus["item"] = text("item")
+    return aus
+
+
 def _spruch_einsetzen(zeile: str, werte: Dict[str, str]) -> str:
     """Platzhalter {name} durch Werte ersetzen. Unbekannte Platzhalter bleiben wortwörtlich
     stehen (kein KeyError wie bei str.format), und eingesetzte Werte werden nicht erneut
@@ -3838,7 +4198,9 @@ def _spruch_werte(ev: Dict[str, Any], sprache: str) -> Optional[Dict[str, str]]:
 
 
 def _spruch_embed_anwenden(e: discord.Embed, feed: Optional[Dict[str, Any]], feed_key: Optional[str],
-                           ev: Dict[str, Any], sprache: str) -> None:
+                           ev: Dict[str, Any], sprache: str,
+                           positions: Optional[Dict[str, Dict]] = None,
+                           conn: Optional["ServerConnection"] = None) -> None:
     """Ersetzt die Beschreibung des Embeds durch einen zufällig gewählten Spruch dieses Feeds.
     Eigene Zeilen des Feeds gewinnen; sonst der Standard-Satz in der Feed-Sprache. Fasst nichts
     an, wenn der Feed-Typ keine Sprüche kennt oder etwas schiefgeht - der Versand geht vor."""
@@ -3846,30 +4208,37 @@ def _spruch_embed_anwenden(e: discord.Embed, feed: Optional[Dict[str, Any]], fee
     if satz is None:
         return
     try:
-        werte = _spruch_werte(ev, sprache)
-        if werte is None:
+        basis = _spruch_werte(ev, sprache)
+        if basis is None:
             return
+        alle = {**_spruch_mehr_werte(ev, sprache, positions, conn), **basis}
+        werte = {n: alle.get(n) for n in satz["platzhalter"] + satz["mehr"]}
         eigene = (feed or {}).get("sprueche")
         zeilen = _spruch_zeilen_pruefen(eigene) if isinstance(eigene, list) else None
-        if not isinstance(zeilen, list):
-            if satz["nur_eigene"]:
-                return                      # Standard lässt den bisherigen Satz unangetastet
-            zeilen = satz["en" if sprache == "en" else "de"]
+        standard = [] if satz["nur_eigene"] else satz["en" if sprache == "en" else "de"]
+        # Location am Feed ausgeschaltet: der Ort darf auch über einen Platzhalter nicht in den Satz geraten.
+        gesperrt = _SPRUCH_ORT_NAMEN if not (feed or {}).get("location", True) else ()
+        text = _spruch_auswaehlen(zeilen if isinstance(zeilen, list) else [], standard, werte, sprache, gesperrt)
+        if text is None:
+            return                          # nur_eigene ohne passende Zeile: bisheriger Satz bleibt
         # Discord erlaubt hoechstens 4096 Zeichen Beschreibung - eine Zeile voller
         # wiederholter Platzhalter plus langer Namen koennte das sonst reissen.
-        e.description = _spruch_einsetzen(random.choice(zeilen), werte)[:4096]
+        e.description = text[:4096]
     except Exception:  # noqa: BLE001 – ein kaputter Spruch darf den Versand nie kippen
         pass
 
 
 def _spruch_bot_zeile(gid: Any, conn: Optional["ServerConnection"], feed_key: str, unterkey: str,
-                      werte: Dict[str, str]) -> str:
+                      werte: Dict[str, Optional[str]]) -> str:
     """Der Beschreibungssatz einer Bot-Meldung (Shop-Kauf, Miete, Glücksrad-Gewinn) für diese
     Guild: eigene Zeilen aus den Feed-Einstellungen, sonst der Standard in der Feed-Sprache."""
     satz = _SPRUECHE_BOT[feed_key][unterkey]
     sprache = _feed_sprache(conn)
-    zeilen = satz["en" if sprache == "en" else "de"]
+    standard = satz["en" if sprache == "en" else "de"]
+    zeilen: List[str] = []
     try:
+        werte = {**{n: None for n in satz["platzhalter"] + satz["mehr"]},
+                 **_spruch_server_werte(conn, datetime.now(timezone.utc).strftime("%H:%M UTC")), **werte}
         feed = cfg.feed_settings(int(gid), feed_key, conn.service_id if conn is not None else None)
         eigene = (feed or {}).get("sprueche")
         if isinstance(eigene, dict):
@@ -3878,7 +4247,8 @@ def _spruch_bot_zeile(gid: Any, conn: Optional["ServerConnection"], feed_key: st
                 zeilen = geprueft
     except Exception:  # noqa: BLE001
         pass
-    return _spruch_einsetzen(random.choice(zeilen), werte)[:4096]
+    text = _spruch_auswaehlen(zeilen, standard, werte, sprache)
+    return (text if text is not None else _spruch_einsetzen(standard[0], {k: str(v) for k, v in werte.items()}))[:4096]
 
 
 class EmbedBuilder:
@@ -5875,6 +6245,8 @@ class DayZBot(discord.Client):
         # Der Discovery-Retry haengt jetzt an der jeweiligen Verbindung
         # (ServerConnection.discover_retry_ts), nicht mehr am Bot.
 
+    _symbole_task: Optional["asyncio.Task[None]"] = None
+
     async def setup_hook(self):
         # Vor dem Registrieren setzen, damit die uebersetzten Namen gleich
         # mit hochgeladen werden (siehe _BefehlsUebersetzer oben).
@@ -6217,6 +6589,9 @@ class DayZBot(discord.Client):
         await self.change_presence(
             activity=discord.Activity(type=discord.ActivityType.watching, name="DayZ Server Logs 🎮")
         )
+        # Eigene Symbole für die Feeds: im Hintergrund, damit der erste Upload den Start nicht aufhält.
+        if not _SYMBOL_IDS and (self._symbole_task is None or self._symbole_task.done()):
+            self._symbole_task = asyncio.create_task(_symbole_starten(self))
         # on_ready feuert auch bei jedem Discord-Reconnect → nur einmal initialisieren
         # (sonst leakt die alte aiohttp-Session und FTP wird unnötig neu gescannt)
         #
@@ -7038,7 +7413,7 @@ class DayZBot(discord.Client):
         else:
             conn.online_since = None
         await self._offline_waechter(conn, info)
-        embed = self._build_status_embed(info, conn)
+        embed = _mit_symbolen(self._build_status_embed(info, conn))
         # Nur die Guild dieses Servers – sonst saehe jeder Discord-Server den
         # Status aller Kunden.
         for gid_str in [str(g) for g in conn.guild_ids]:
@@ -7763,7 +8138,7 @@ class DayZBot(discord.Client):
                     continue
                 e = self._restart_countdown_bauen(conn, nxt, mins)
                 try:
-                    await ch.send(embed=e)
+                    await ch.send(embed=_mit_symbolen(e))
                 except Exception as ex:  # noqa: BLE001
                     log.error(f"[AUTO-AUFGABEN] Countdown-Versand fehlgeschlagen: {ex}")
 
@@ -7805,7 +8180,7 @@ class DayZBot(discord.Client):
                         f"position and loot."),
                     color=0xE74C3C if mins <= 5 else (0xE67E22 if mins <= 15 else 0xF1C40F))
                 try:
-                    await ch.send(embed=e)
+                    await ch.send(embed=_mit_symbolen(e))
                 except Exception as ex:  # noqa: BLE001
                     log.error(f"[AUTO-AUFGABEN] Kartenwechsel-Ankündigung fehlgeschlagen: {ex}")
 
@@ -7983,7 +8358,7 @@ class DayZBot(discord.Client):
                 ch = await self._resolve_channel(int(task["channel_id"]))
                 if ch is not None:
                     try:
-                        await ch.send(embed=e)
+                        await ch.send(embed=_mit_symbolen(e))
                     except Exception as ex:  # noqa: BLE001
                         log.error(f"[AUTO-AUFGABEN] Channel-Versand fehlgeschlagen: {ex}")
             if task.get("task") != "map_rotation":      # Kartenwechsel setzt den nächsten Schritt selbst
@@ -8194,7 +8569,7 @@ class DayZBot(discord.Client):
         if (nachricht_id and task.get("letzte_spieler") == namen
                 and task.get("letzte_anzahl") == gesamt):
             return True, "Liste unverändert – keine Nachricht bearbeitet"
-        embed = _online_liste_embed(conn, namen, str(task.get("note") or ""), gesamt)
+        embed = _mit_symbolen(_online_liste_embed(conn, namen, str(task.get("note") or ""), gesamt))
         if nachricht_id:
             try:
                 nachricht = await ch.fetch_message(int(nachricht_id))
@@ -9118,14 +9493,15 @@ class DayZBot(discord.Client):
             ch_id = feed["channel_id"]
             send_embed = _feed_anwenden(embed.copy(), feed)
             # Sprüche: zufälliger Beschreibungssatz je Feed (eigene Zeilen oder Standard-Satz).
-            _spruch_embed_anwenden(send_embed, feed, treffer_schluessel, ev, _feed_sprache(conn))
+            _spruch_embed_anwenden(send_embed, feed, treffer_schluessel, ev, _feed_sprache(conn),
+                                   _p.player_positions if _p else None, conn)
             reward_line = rewards.get(int(gid_str))
             if reward_line:
                 send_embed.add_field(name=_ft(conn, "💰 Belohnung", "💰 Reward"), value=reward_line, inline=False)
             ch = await self._resolve_channel(int(ch_id))
             if ch:
                 try:
-                    await ch.send(embed=send_embed)
+                    await ch.send(embed=_mit_symbolen(send_embed, treffer_schluessel))
                     self._dispatch_merken(conn, ev, "gepostet",
                                          feed_typ=treffer_schluessel, channel=str(ch_id))
                 except discord.Forbidden:
@@ -30418,7 +30794,7 @@ async def cmd_test(interaction: discord.Interaction, zeilen: int = 500,
         )
 
         try:
-            await ch.send(embed=embed)
+            await ch.send(embed=_mit_symbolen(embed))
             sent.append((lt, ch.mention))
         except discord.Forbidden:
             errors.append((lt, _t(interaction, f"Keine Schreibrechte in {ch.mention}",
@@ -35014,6 +35390,8 @@ async def _post_feed(guild_id: Union[int, str, List[int], List[str], None],
     Versand (falscher/geloeschter Channel, fehlende Berechtigung) fuer den
     Aufrufer nicht von einem erfolgreichen zu unterscheiden – bei Zonen-Pings
     lief dadurch der Cooldown, obwohl nie etwas ankam (siehe _post_zone_ping)."""
+    embed = _mit_symbolen(embed)
+
     async def _send(ch_id: int, tag: str) -> Tuple[bool, str]:
         ch = await bot._resolve_channel(int(ch_id))
         if not ch:
@@ -35947,7 +36325,9 @@ def _economy_spruch(conf: Dict[str, Any], feld: str, standard: List[str], amount
     ("zeilen"/"fehl_zeilen", Dashboard) oder die Standard-Liste. {amount} wird eingesetzt;
     eigene Zeilen werden wie getippt gepostet (keine Uebersetzung)."""
     zeilen = _spruch_zeilen_pruefen(conf.get(feld)) if isinstance(conf.get(feld), list) else None
-    if not isinstance(zeilen, list):
+    if isinstance(zeilen, list):
+        zeilen = [_spruch_zeile_berichtigen(z, ["amount"])[0] for z in zeilen]
+    else:
         zeilen = standard
     return _spruch_einsetzen(random.choice(zeilen), {"amount": amount_text})
 
@@ -38525,7 +38905,10 @@ async def _miete_ausfuehren(conn: "ServerConnection", gid: int, uid: int, user_n
     feed = discord.Embed(
         title=_ft(conn, "🚗 MIET-KAUF", "🚗 RENTAL PURCHASE"),
         description=_spruch_bot_zeile(gid, conn, "shop_log", "miete",
-                                      {"player": f"<@{uid}>", "item": str(it["name"]), "neustarts": str(restarts)}),
+                                      {"player": f"<@{uid}>", "item": str(it["name"]), "neustarts": str(restarts),
+                                       "preis": _fmt_money(total, conn), "ort": near or f"{x:.0f} / {z:.0f}",
+                                       "coords": f"{x:.0f} / {z:.0f}", "nummer": str(rental_id),
+                                       "map_link": f"[{_ft(conn, 'Karte', 'Map')}]({loc_url})"}),
         color=0x3498DB)
     feed.add_field(name=_ft(conn, "Preis", "Price"), value=_fmt_money(total, conn), inline=True)
     feed.add_field(name=_ft(conn, "Ort", "Location"), value=f"[{x:.1f} / {z:.1f}]({loc_url}){near_feed}", inline=True)
@@ -41128,7 +41511,10 @@ async def _kauf_ausfuehren_innen(conn: "ServerConnection", gid: int, uid: int, u
     feed = discord.Embed(
         title=_ft(conn, "🛒 SHOP-KAUF", "🛒 SHOP PURCHASE"),
         description=_spruch_bot_zeile(gid, conn, "shop_log", "kauf",
-                                      {"player": f"<@{uid}>", "menge": str(amount), "item": str(it["name"])}),
+                                      {"player": f"<@{uid}>", "menge": str(amount), "item": str(it["name"]),
+                                       "preis": _fmt_money(total, conn), "ort": near or f"{x:.0f} / {z:.0f}",
+                                       "coords": f"{x:.0f} / {z:.0f}", "nummer": str(purchase_id),
+                                       "map_link": f"[{_ft(conn, 'Karte', 'Map')}]({loc_url})"}),
         color=0x3498DB)
     feed.add_field(name=_ft(conn, "Preis", "Price"), value=_fmt_money(total, conn), inline=True)
     feed.add_field(name=_ft(conn, "Ort", "Location"), value=f"[{x:.1f} / {z:.1f}]({loc_url}){near_feed}", inline=True)
@@ -42142,7 +42528,7 @@ def _ev_summary(ev: Dict[str, Any], etype: str) -> str:
     g = ev.get
     if etype == "kill_pvp":
         w = f" mit {g('weapon')}" if g("weapon") else ""
-        d = f" ({g('distance')} m)" if g("distance") else ""
+        d = f" ({g('distance')} m)" if g("distance") and g("distance") != "?" else ""      # "?" = Nahkampf
         return f"{g('killer','?')} → {g('victim','?')}{w}{d}"
     if etype == "damage":
         umwelt = _EV_UMWELT_SCHADEN.get(str(g("attacker") or ""))
@@ -42351,7 +42737,7 @@ _SESS_PUBLIC_EXACT = ("/", "/index.html", "/api/session", "/favicon.ico", "/api/
 _SESS_OHNE_TOKEN = ("/api/my-guilds", "/api/my-guilds/select", "/api/options",
                      "/api/consent", "/api/bugreport", "/api/bugreport/status",
                      # Spracheinstellung des Kontos: ein Spieler hat nie einen Token, soll die Sprache aber wechseln koennen
-                     "/api/sprache")
+                     "/api/sprache", "/api/design")
 # Der Spielerbereich: ebenfalls nur mit Discord-Anmeldung, aber ganz ohne Nitrado-Token - ein Spieler hat nie
 # einen. Die Absicherung macht jeder Handler selbst ueber _spieler_ctx (Mitgliedschaft, Server, Rollen).
 _SESS_SPIELER_PREFIX = "/api/me/"
@@ -46586,6 +46972,7 @@ async def api_get_session(request: web.Request) -> web.Response:
                    "bot": _bot_identity(), "version": _frontend_version(),
                    "consent_ok": _consent_ok(discord_user),
                    "sprache": _sprache_von(discord_user),
+                   "design": _design_von(discord_user),
                    "token_invalid": bool((sess or {}).get("token_invalid"))})
     _conn = _conn_for_session(sess)
     return ok({
@@ -46613,6 +47000,7 @@ async def api_get_session(request: web.Request) -> web.Response:
         "discord": discord_user,
         "consent_ok": _consent_ok(discord_user),
         "sprache": _sprache_von(discord_user),
+        "design": _design_von(discord_user),
         # Name und Bild des Bots fuer die Kopfzeile – oeffentliche Discord-Angaben,
         # kein Token und keine Application-ID.
         "bot": _bot_identity(),
@@ -46679,6 +47067,68 @@ async def post_sprache(request: web.Request) -> web.Response:
     cfg.sprache[str(discord_user["id"])] = lang
     cfg.save(SPRACHE_FILE, cfg.sprache)
     return ok({"sprache": lang})
+
+
+# ── Aussehen des Dashboards je Konto (Knopf "Aussehen") ──
+# Nur feste Auswahlwerte, Zahlen in Grenzen und Farben als #rrggbb: der Browser baut daraus CSS-Variablen, freier Text
+# hat darin nichts verloren.
+_DESIGN_WAHL: Dict[str, Tuple[str, ...]] = {
+    "layout": ("kommandostand", "feldkarte", "ausruestung"),
+    "grund": ("standard", "schwarz", "nacht", "wald", "oliv", "marine", "graphit", "rost"),
+    "schrift": ("layout", "klar"),
+    "ecken": ("eckig", "rund"),
+}
+_DESIGN_ZAHL: Dict[str, Tuple[int, int]] = {"hell": (-50, 100), "groesse": (90, 130)}
+_DESIGN_FARBE = ("akzent", "text")
+
+
+def _design_pruefen(roh: Any) -> Tuple[Dict[str, Any], Optional[str]]:
+    """(bereinigte Einstellungen, Fehlermeldung). Unbekannte Schlüssel fallen weg, fehlende gelten als Standard."""
+    if not isinstance(roh, dict):
+        return {}, "Ungültige Einstellungen."
+    aus: Dict[str, Any] = {}
+    for key, erlaubt in _DESIGN_WAHL.items():
+        if roh.get(key) is not None:
+            if not isinstance(roh[key], str) or roh[key] not in erlaubt:
+                return {}, f"Ungültiger Wert für {key}."
+            aus[key] = roh[key]
+    for key, (von, bis) in _DESIGN_ZAHL.items():
+        wert = roh.get(key)
+        if wert is not None:
+            if isinstance(wert, bool) or not isinstance(wert, int) or not von <= wert <= bis:
+                return {}, f"Ungültiger Wert für {key}."
+            aus[key] = wert
+    for key in _DESIGN_FARBE:
+        wert = roh.get(key)
+        if wert is not None:
+            if not isinstance(wert, str) or not re.fullmatch(r"standard|#[0-9a-fA-F]{6}", wert):
+                return {}, f"Ungültiger Wert für {key}."
+            aus[key] = wert.lower()
+    return aus, None
+
+
+def _design_von(discord_user: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not discord_user or not discord_user.get("id"):
+        return None
+    wert, fehler = _design_pruefen(cfg.design.get(str(discord_user["id"])))
+    return wert if fehler is None and wert else None
+
+
+async def post_design(request: web.Request) -> web.Response:
+    """Aussehen am Discord-Konto speichern (geräteübergreifend, wie die Sprache). Leer = zurück auf Standard."""
+    sess = _sess_get(request)
+    discord_user = (sess or {}).get("discord")
+    if not sess or not discord_user or not discord_user.get("id"):
+        return err("Bitte zuerst mit Discord anmelden.", 401)
+    wert, fehler = _design_pruefen((await body(request)).get("design"))
+    if fehler is not None:
+        return err(fehler, 400)
+    if wert:
+        cfg.design[str(discord_user["id"])] = wert
+    else:
+        cfg.design.pop(str(discord_user["id"]), None)
+    cfg.save(DESIGN_FILE, cfg.design)
+    return ok({"design": wert})
 
 
 async def post_logout(request: web.Request) -> web.Response:
@@ -46773,11 +47223,9 @@ async def get_feeds(request: web.Request) -> web.Response:
         # Sprüche-Definition fuers Dashboard: Platzhalter + Standard-Zeilen (beide Sprachen).
         if k in _SPRUECHE:
             s = _SPRUECHE[k]
-            eintrag["sprueche_def"] = {"platzhalter": s["platzhalter"], "de": s["de"], "en": s["en"],
-                                       "nur_eigene": s["nur_eigene"]}
+            eintrag["sprueche_def"] = {**_spruch_def_payload(s), "nur_eigene": s["nur_eigene"]}
         elif k in _SPRUECHE_BOT:
-            eintrag["sprueche_def"] = {"unter": {u: {"platzhalter": s["platzhalter"], "de": s["de"], "en": s["en"]}
-                                                 for u, s in _SPRUECHE_BOT[k].items()}}
+            eintrag["sprueche_def"] = {"unter": {u: _spruch_def_payload(s) for u, s in _SPRUECHE_BOT[k].items()}}
         feed_types.append(eintrag)
     return ok({
         "feed_sprache": _feed_sprache(conn),
@@ -46840,7 +47288,15 @@ def _kanal_gehoert_guilds(guild_ids: Iterable[int], kanal_id: int,
     return err(f"Diese {feld}-ID gibt es in dem gewählten Discord-Server nicht.")
 
 
-def _sprueche_feld_pruefen(log_type: str, roh: Any) -> Tuple[Any, Optional[str]]:
+def _spruch_def_payload(satz: Dict[str, Any]) -> Dict[str, Any]:
+    """Was der Editor im Dashboard über die Sprüche eines Feeds wissen muss."""
+    namen = satz["platzhalter"] + satz["mehr"]
+    return {"platzhalter": satz["platzhalter"], "mehr": satz["mehr"], "wichtig": satz["wichtig"],
+            "ort": [n for n in namen if n in _SPRUCH_ORT_NAMEN],
+            "schreibweisen": _spruch_schreibweisen(namen), "de": satz["de"], "en": satz["en"]}
+
+
+def _sprueche_feld_pruefen(log_type: str, roh: Any, bisher: Any = None) -> Tuple[Any, Optional[str]]:
     """Das "sprueche"-Feld eines set_feed-Aufrufs: (gespeicherter Wert oder None, Fehlermeldung).
     Ereignis-Feeds speichern eine Liste, shop_log/economy_log ein Dict je Meldungsart."""
     if roh is None:
@@ -46853,6 +47309,10 @@ def _sprueche_feld_pruefen(log_type: str, roh: Any) -> Tuple[Any, Optional[str]]
             if unterkey not in _SPRUECHE_BOT[log_type]:
                 return None, f"Unbekannte Meldungsart: {unterkey}"
             zeilen = _spruch_zeilen_pruefen(zeilen_roh)
+            if isinstance(zeilen, list):
+                satz = _SPRUECHE_BOT[log_type][unterkey]
+                zeilen = _spruch_namen_pruefen(zeilen, satz["platzhalter"] + satz["mehr"],
+                                               bisher.get(unterkey) if isinstance(bisher, dict) else None)
             if isinstance(zeilen, str):
                 return None, zeilen
             if zeilen:
@@ -46860,6 +47320,9 @@ def _sprueche_feld_pruefen(log_type: str, roh: Any) -> Tuple[Any, Optional[str]]
         return (aus or None), None
     if log_type in _SPRUECHE:
         zeilen = _spruch_zeilen_pruefen(roh)
+        if isinstance(zeilen, list):
+            satz = _SPRUECHE[log_type]
+            zeilen = _spruch_namen_pruefen(zeilen, satz["platzhalter"] + satz["mehr"], bisher)
         if isinstance(zeilen, str):
             return None, zeilen
         return zeilen, None
@@ -46907,7 +47370,7 @@ async def set_feed(request: web.Request) -> web.Response:
         # Kommt "sprueche" mit (ohne channel_id schickt das Frontend das zwar nie,
         # die API soll es aber nicht stillschweigend verwerfen): mitspeichern.
         if "sprueche" in data:
-            sprueche, fehler_text = _sprueche_feld_pruefen(log_type, data.get("sprueche"))
+            sprueche, fehler_text = _sprueche_feld_pruefen(log_type, data.get("sprueche"), vorhanden.get("sprueche"))
             if fehler_text is not None:
                 return err(fehler_text)
             if sprueche is None:
@@ -46978,7 +47441,7 @@ async def set_feed(request: web.Request) -> web.Response:
     # Eigene Sprüche: nur wenn der Aufruf das Feld mitschickt, sonst bleiben die
     # gespeicherten erhalten (gleiche Regel wie bei "enabled").
     if "sprueche" in data:
-        sprueche, fehler_text = _sprueche_feld_pruefen(log_type, data.get("sprueche"))
+        sprueche, fehler_text = _sprueche_feld_pruefen(log_type, data.get("sprueche"), (bisher or {}).get("sprueche"))
         if fehler_text is not None:
             return err(fehler_text)
         if sprueche is not None:
@@ -59775,6 +60238,8 @@ def _teilobjekt_mergen(vorhanden: Any, neu: Dict[str, Any],
             if feld not in werte:
                 continue
             zeilen = _spruch_zeilen_pruefen(werte[feld])
+            if isinstance(zeilen, list):
+                zeilen = _spruch_namen_pruefen(zeilen, ["amount"], eintrag.get(feld))
             if isinstance(zeilen, str):
                 return None, f"{unterschluessel}.{feld}: {zeilen}"
             if zeilen:
@@ -61203,6 +61668,7 @@ def build_app() -> web.Application:
     r.add_post("/api/dashboard/rate-limit-abort", api_dash_rate_limit_abort)
     r.add_get("/api/dashboard/rate-limit-status", api_dash_rate_limit_status)
     r.add_post("/api/sprache", post_sprache)
+    r.add_post("/api/design", post_design)
 
     # ── Feeds ──
     r.add_get("/api/feeds", get_feeds)
@@ -62099,6 +62565,7 @@ async def stop_dashboard() -> None:
 # neue Fassung ersetzt werden (siehe _extract_assets).
 _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
     "index.html": (
+        "8b8c86582f13d956acb6abc101aa9811f3efa7fc9e52ee50cd3fe57527bdcd47",
         "ee59a45a226efb5939f7f1520c7ed7858ce97f4a088189aed9f770f12cfd78ef",
         "331ab21f9ae834c3bd33a4781197f08cc6fc854dc20f754a8a3a6aeec18b98a8",
         "830fc5155fe892d5d1325b0d896965aa0b1f3c5ed6a3486e9c927dc9e47064f0",
@@ -62141,6 +62608,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "7669dcb4c7cef2b712482e6d94f94e4a3498a23f60d9bc68d046728b9b420267",
     ),
     "styles.css": (
+        "e6c4e72b52ce3ae68336b3414d75e5b3eb26b460b836eb3da00eb612e262c72d",
         "6d1149b018811dbe7575d015e75f0d490ce8bf9b2b5ba2934af91abe0f0f6579",
         "854cd5c0116ef9230d2534c486b88c6dff38df66194defb0c429309ea4add035",
         "0dcb70fa1bee603d45b9b0dca4a0b8437f1b7ae65182c15d242f9eb625a3cfee",
@@ -62203,6 +62671,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "3e8f3446b769d3d35f95bf691ffdf82beebbaff95872170c285fb2869780f93f",
     ),
     "app.js": (
+        "4925acc2d033828f701fd6f14b68b920575a9efe1121e42dbe0d01d6e78951ac",
         "414ce43ff15bcfac33b250162ae2fb06266f3b7a9d718ffcde7cb117e948976a",
         "df2cf11148a28015618bc736087f6d1330bf9b326b39b56e1cf64eb8895d571c",
         "bbffe58380f061fc4c8db16114c0d531174f974a2f3e07d8148ba123d8103b83",

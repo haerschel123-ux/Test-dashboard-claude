@@ -181,3 +181,9 @@ def test_stufen_kommen_schon_mit_der_sitzung(reg):
     (st, d), = _ruf(_sitzung(A), ("GET", "/api/session", None))
     stufen = d["data"]["bereich_stufen"]
     assert st == 200 and stufen["tools"] == "beta" and stufen["roleshop"] == "public" and stufen["zones"] == "premium"
+
+
+def test_nahkampf_kill_ohne_fragezeichen_meter():
+    ev = {"killer": "A", "victim": "B", "weapon": "Hunting Knife", "distance": "?"}
+    assert bot._ev_summary(ev, "kill_pvp") == "A → B mit Hunting Knife"
+    assert bot._ev_summary(dict(ev, distance="12.5"), "kill_pvp") == "A → B mit Hunting Knife (12.5 m)"

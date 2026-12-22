@@ -9,6 +9,8 @@ log_state.json
 announcements.json
 events_recent.json
 bot_audit.json
+sprache.json
+design.json
 stripe_tickets.json
 stripe_subscriptions.json
 
