@@ -1,5 +1,6 @@
 # ─── Secrets & Laufzeitdaten – NICHT committen ───
 config.json
+token_schluessel.txt
 connections.json
 connections.json.*
 guilds_config.json

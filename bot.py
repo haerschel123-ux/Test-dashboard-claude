@@ -36,6 +36,7 @@ import random
 import xml.etree.ElementTree as ET
 import threading
 import functools
+import contextlib
 import contextvars
 import dataclasses
 import copy
@@ -44,6 +45,7 @@ import zipfile
 import tempfile
 import base64
 import zlib
+import gzip
 import secrets
 import mimetypes
 mimetypes.add_type("image/avif", ".avif")
@@ -101,6 +103,83 @@ def _json_sicher_schreiben(path: str, data: Any, indent: Optional[int] = 2) -> N
         except OSError:
             pass
         raise
+
+
+# ── Zugangsdaten verschluesselt ablegen ──────────────────────────────────
+# Nitrado-Token und FTP-Passwoerter stehen in config.json/connections.json. Mit einem Schluessel auf dem Bot-Server
+# (Umgebungsvariable TOKEN_SCHLUESSEL, sonst Datei token_schluessel.txt) landen sie dort nur noch verschluesselt – im
+# Arbeitsspeicher bleiben sie Klartext, der uebrige Code merkt davon nichts. Ohne Schluessel ist alles wie frueher.
+_GEHEIM_FELDER = ("nitrado_token", "ftp_password")
+_GEHEIM_VORSATZ = "enc1:"
+_GEHEIM_DATEI = "token_schluessel.txt"
+_GEHEIM_MIN = 24
+
+
+class _Tresor:
+    def __init__(self) -> None:
+        self.fernet: Any = None
+        self.hinweis = ""
+
+    def laden(self) -> None:
+        """Schluessel einlesen. Der Wert selbst wird nie ausgegeben. TOKEN_SCHLUESSEL_ALT entschluesselt zusaetzlich,
+        damit sich der Schluessel wechseln laesst, ohne dass jeder Kunde seinen Token neu eintragen muss."""
+        self.fernet, self.hinweis = None, ""
+        wert = str(os.environ.get("TOKEN_SCHLUESSEL") or "").strip()
+        if not wert:
+            try:
+                with open(_GEHEIM_DATEI, "r", encoding="utf-8-sig") as f:
+                    wert = f.read().strip()
+            except FileNotFoundError:
+                self.hinweis = "kein Schluessel hinterlegt"
+                return
+            except (OSError, ValueError) as e:
+                self.hinweis = f"{_GEHEIM_DATEI} nicht lesbar ({type(e).__name__})"
+                return
+        if len(wert) < _GEHEIM_MIN:
+            self.hinweis = f"Schluessel zu kurz (mindestens {_GEHEIM_MIN} Zeichen)"
+            return
+        try:
+            from cryptography.fernet import Fernet, MultiFernet
+        except Exception as e:  # noqa: BLE001 – kaputte Installation darf den Start nicht verhindern
+            self.hinweis = f"Paket cryptography nicht nutzbar ({type(e).__name__})"
+            return
+
+        def fernet(text: str) -> Any:
+            roh = hashlib.scrypt(text.encode("utf-8"), salt=b"brigarde-killfeed/zugangsdaten/1", n=2 ** 14, r=8, p=1, dklen=32)
+            return Fernet(base64.urlsafe_b64encode(roh))
+        alt = str(os.environ.get("TOKEN_SCHLUESSEL_ALT") or "").strip()
+        self.fernet = MultiFernet([fernet(wert)] + ([fernet(alt)] if alt else []))
+
+    def zu(self, wert: Any) -> Any:
+        if self.fernet is None or not isinstance(wert, str) or not wert or wert.startswith(_GEHEIM_VORSATZ):
+            return wert
+        return _GEHEIM_VORSATZ + self.fernet.encrypt(wert.encode("utf-8")).decode("ascii")
+
+    def auf(self, wert: Any) -> Any:
+        """Klartext – oder der verschluesselte Wert unveraendert, wenn der Schluessel fehlt oder nicht passt. So geht beim
+        naechsten Speichern nichts verloren und mit dem richtigen Schluessel ist alles wieder da."""
+        if self.fernet is None or not _ist_verschluesselt(wert):
+            return wert
+        try:
+            return self.fernet.decrypt(wert[len(_GEHEIM_VORSATZ):].encode("ascii")).decode("utf-8")
+        except Exception:  # noqa: BLE001 – InvalidToken, kaputte Zeichen
+            return wert
+
+    def zu_dict(self, daten: Dict[str, Any]) -> Dict[str, Any]:
+        return {k: (self.zu(v) if k in _GEHEIM_FELDER else v) for k, v in daten.items()}
+
+    def auf_dict(self, daten: Dict[str, Any]) -> Dict[str, Any]:
+        for k in _GEHEIM_FELDER:
+            if k in daten:
+                daten[k] = self.auf(daten[k])
+        return daten
+
+
+def _ist_verschluesselt(wert: Any) -> bool:
+    return isinstance(wert, str) and wert.startswith(_GEHEIM_VORSATZ)
+
+
+_tresor = _Tresor()
 
 
 def _berlin_tz():
@@ -1682,7 +1761,10 @@ class ConfigManager:
 
     def load_all(self):
         _create_helper_files()
+        _tresor.laden()
         self.config    = self._load_or_create(CONFIG_FILE,    DEFAULT_CONFIG)
+        klartext = any(self.config.get(k) and not _ist_verschluesselt(self.config.get(k)) for k in _GEHEIM_FELDER)
+        _tresor.auf_dict(self.config)
         self.guilds    = self._load_or_create(GUILDS_FILE,    {})
         self.bans      = self._load_or_create(BANLIST_FILE,   {})
         self.log_state = self._load_or_create(LOG_STATE_FILE, {})
@@ -1696,6 +1778,8 @@ class ConfigManager:
         if self._merge_defaults(self.config, DEFAULT_CONFIG):
             self.save_config()
             log.info("[CONFIG] config.json um neue Standard-Felder ergänzt.")
+        elif klartext and _tresor.fernet is not None:
+            self.save_config()                      # einmalig: vorhandene Zugangsdaten verschluesseln
         # Verbundene Nitrado-Server laden. Beim ersten Start nach dem Update
         # wird daraus eine bestehende Einzelserver-Einrichtung uebernommen.
         connections.load()
@@ -1719,7 +1803,7 @@ class ConfigManager:
         """Lädt config.json zur Laufzeit neu (für /economy_reload)."""
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                self.config = json.load(f)
+                self.config = _tresor.auf_dict(json.load(f))
             if self._merge_defaults(self.config, DEFAULT_CONFIG):
                 self.save_config()
             return True
@@ -1738,7 +1822,7 @@ class ConfigManager:
     def save(self, path: str, data: Any):
         _json_sicher_schreiben(path, data)
 
-    def save_config(self):   self.save(CONFIG_FILE,    self.config)
+    def save_config(self):   self.save(CONFIG_FILE,    _tresor.zu_dict(self.config))
     def save_guilds(self):   self.save(GUILDS_FILE,    self.guilds)
     def save_bans(self):     self.save(BANLIST_FILE,   self.bans)
     def save_log_state(self):self.save(LOG_STATE_FILE, self.log_state)
@@ -1965,7 +2049,7 @@ class ConfigManager:
     def has_nitrado_token(self) -> bool:
         """True, wenn ein echter Nitrado-Token gesetzt ist (kein Platzhalter)."""
         val = str(self.config.get("nitrado_token") or "").strip()
-        return bool(val) and "HIER" not in val and "EINTRAGEN" not in val
+        return bool(val) and not _ist_verschluesselt(val) and "HIER" not in val and "EINTRAGEN" not in val
 
 cfg = ConfigManager()
 
@@ -2541,7 +2625,52 @@ _TASK_MAX_RUECKSTAND = 10 * 365 * 24 * 3600
 # ══════════════════════════════════════════════════════════════
 #  FTP-Manager  (sync, läuft in ThreadPoolExecutor)
 # ══════════════════════════════════════════════════════════════
+class _LeseCache:
+    """Zuletzt gelesene grosse Missionsdateien (types.xml & Co.), gepackt im Speicher.
+
+    Ein Eintrag gilt nur, solange Aenderungszeit UND Groesse auf dem Server unveraendert sind – das fragt
+    ``FTPManager._lesen`` vor jeder Benutzung ab. Der Inhalt ist also immer der aktuelle, nur das erneute
+    Herunterladen entfaellt. Aeltestes fliegt zuerst raus, sobald ``MAX`` Bytes ueberschritten sind."""
+    MIN = 64 * 1024                  # darunter ist Herunterladen genauso schnell wie Nachfragen
+    MAX = 24 * 1024 * 1024
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._werte: "collections.OrderedDict[Tuple[str, str, str], Tuple[Tuple[str, int], bytes]]" = collections.OrderedDict()
+        self._groesse = 0
+
+    def holen(self, key: Tuple[str, str, str], stand: Tuple[str, int]) -> Optional[bytes]:
+        with self._lock:
+            e = self._werte.get(key)
+            if e is None or e[0] != stand:
+                return None
+            self._werte.move_to_end(key)
+        return zlib.decompress(e[1])
+
+    def merken(self, key: Tuple[str, str, str], stand: Tuple[str, int], daten: bytes) -> None:
+        gepackt = zlib.compress(daten, 1)
+        self.weg(key)
+        if len(gepackt) > self.MAX // 4:
+            return
+        with self._lock:
+            self._werte[key] = (stand, gepackt)
+            self._groesse += len(gepackt)
+            while self._groesse > self.MAX:
+                _k, alt = self._werte.popitem(last=False)
+                self._groesse -= len(alt[1])
+
+    def weg(self, key: Tuple[str, str, str]) -> None:
+        with self._lock:
+            alt = self._werte.pop(key, None)
+            if alt is not None:
+                self._groesse -= len(alt[1])
+
+
 class FTPManager:
+    _lese_cache = _LeseCache()
+    # So lange nach der letzten erfolgreichen Antwort gilt die Verbindung als lebendig; ein NOOP vor jedem
+    # Befehl kostet sonst jedes Mal eine volle Netz-Laufzeit. Ist sie doch tot, verbindet _with_conn neu.
+    _FTP_NOOP_AB = 5.0
     # Nach so vielen Sekunden wird die gehaltene FTP-Verbindung proaktiv neu
     # aufgebaut statt nur per NOOP am Leben gehalten - schuetzt gegen einen
     # moeglichen Verzeichnis-Listing-Cache auf Verbindungsebene beim Hoster
@@ -2598,6 +2727,10 @@ class FTPManager:
         # kein Neustart) - ein frischer FTP-Login haette die Datei sofort
         # gesehen. Siehe _FTP_MAX_VERBINDUNGSALTER unten.
         self._ftp_verbunden_seit: float = 0.0
+        self._ftp_zuletzt: float = 0.0
+        self._kleine_dateien: Set[str] = set()   # lohnen keine Nachfrage (siehe _lesen)
+        self._mdtm_geht = True
+        self._ohne_stand: Set[str] = set()
 
     def _connect(self) -> ftplib.FTP:
         ftp = ftplib.FTP()
@@ -2655,9 +2788,10 @@ class FTPManager:
                     if self._ftp is None:
                         self._ftp = self._connect()
                         self._ftp_verbunden_seit = time.monotonic()
-                    else:
+                    elif time.monotonic() - self._ftp_zuletzt > self._FTP_NOOP_AB:
                         self._ftp.voidcmd("NOOP")   # lebt die Verbindung noch?
                     result = op(self._ftp)
+                    self._ftp_zuletzt = time.monotonic()
                     self.consecutive_failures = 0
                     self.last_error = ""
                     return result
@@ -2671,6 +2805,54 @@ class FTPManager:
                         self.consecutive_failures += 1
                         self.last_error = str(e)
                         raise
+
+    # ── Lesen mit Zwischenspeicher ──
+    def _cache_key(self, path: str) -> Tuple[str, str, str]:
+        return (str(self.host), str(self.user), path)
+
+    def _datei_stand(self, ftp: ftplib.FTP, path: str) -> Optional[Tuple[str, int]]:
+        """(Aenderungszeit, Groesse) laut Server, None wenn er das nicht beantwortet."""
+        try:
+            ftp.voidcmd("TYPE I")               # SIZE zaehlt im Textmodus anders (siehe _connect)
+            zeit = ftp.voidcmd(f"MDTM {path}")[3:].strip()
+            groesse = ftp.size(path)
+        except ftplib.error_perm:
+            return None
+        return (zeit, int(groesse)) if zeit and groesse is not None else None
+
+    def _lesen(self, path: str) -> bytes:
+        """Dateiinhalt; grosse, unveraenderte XML/JSON-Dateien kommen aus dem Zwischenspeicher."""
+        key = self._cache_key(path)
+
+        def op(ftp):
+            stand = None
+            if self._mdtm_geht and path not in self._kleine_dateien and path.lower().endswith((".xml", ".json")):
+                # VOR dem Herunterladen gefragt: aendert sich die Datei dazwischen, passt der Stand beim naechsten
+                # Mal nicht mehr und es wird neu geladen – nie umgekehrt.
+                stand = self._datei_stand(ftp, path)
+                if stand is not None:
+                    daten = self._lese_cache.holen(key, stand)
+                    if daten is not None:
+                        return daten
+            buf = io.BytesIO()
+            try:
+                ftp.retrbinary(f"RETR {path}", buf.write)
+            except ftplib.error_perm:
+                self._kleine_dateien.add(path)      # gibt es (noch) nicht: naechstes Mal direkt lesen
+                raise
+            daten = buf.getvalue()
+            if len(daten) < self._lese_cache.MIN:
+                self._kleine_dateien.add(path)
+            else:
+                self._kleine_dateien.discard(path)
+                if stand is not None and stand[1] == len(daten):
+                    self._lese_cache.merken(key, stand, daten)
+                elif stand is None and path.lower().endswith((".xml", ".json")) and path in self._ohne_stand:
+                    self._mdtm_geht = False         # zweimal keine Antwort auf MDTM/SIZE: Server kann es nicht
+                elif stand is None:
+                    self._ohne_stand.add(path)
+            return daten
+        return self._with_conn(op)
 
     def _effect_area_file_in(self, mission_dir: str) -> str:
         """Realer Pfad der cfgEffectArea.json im Mission-Ordner. Ein bereits
@@ -2767,12 +2949,8 @@ class FTPManager:
             return None
 
     def read_file(self, path: str) -> Optional[str]:
-        def op(ftp):
-            buf = io.BytesIO()
-            ftp.retrbinary(f"RETR {path}", buf.write)
-            return buf.getvalue()
         try:
-            return self._with_conn(op).decode("utf-8", errors="replace")
+            return self._lesen(path).decode("utf-8", errors="replace")
         except Exception as e:
             log.debug(f"[FTP] read_file({path}): {e}")
             return None
@@ -2782,12 +2960,8 @@ class FTPManager:
         Status: 'ok' (Inhalt gelesen), 'missing' (550 – Datei existiert nicht),
         'error' (Verbindung/Timeout/Rechte – Inhalt UNBEKANNT; die Datei darf
         dann NICHT als leer behandelt/überschrieben werden!)."""
-        def op(ftp):
-            buf = io.BytesIO()
-            ftp.retrbinary(f"RETR {path}", buf.write)
-            return buf.getvalue()
         try:
-            return self._with_conn(op).decode("utf-8", errors="replace"), "ok"
+            return self._lesen(path).decode("utf-8", errors="replace"), "ok"
         except ftplib.error_perm as e:
             if str(e).lstrip().startswith("550"):
                 return None, "missing"
@@ -2873,6 +3047,8 @@ class FTPManager:
         except Exception as e:
             log.error(f"[FTP] write_file({path}): {e}")
             return False
+        finally:
+            self._lese_cache.weg(self._cache_key(path))
 
     def write_file_bytes(self, path: str, data: bytes) -> bool:
         """Wie write_file, aber fuer rohe Bytes.
@@ -2895,6 +3071,8 @@ class FTPManager:
         except Exception as e:  # noqa: BLE001
             log.error(f"[FTP] write_file_bytes({path}): {e}")
             return False
+        finally:
+            self._lese_cache.weg(self._cache_key(path))
 
     def mkdir(self, path: str) -> bool:
         """Legt einen Ordner an. Dass er schon existiert, ist kein Fehler."""
@@ -3017,6 +3195,8 @@ class FTPManager:
         except Exception as e:
             log.debug(f"[FTP] delete_file({path}): {e}")
             return False
+        finally:
+            self._lese_cache.weg(self._cache_key(path))
 
     def discover_paths(self, map_name: str = "ChernarusPlus") -> Dict[str, str]:
         """Durchsucht alle bekannten Nitrado-Pfade und gibt gefundene Verzeichnisse zurück.
@@ -4735,7 +4915,13 @@ class ServerConnection:
 
     @property
     def token(self) -> str:
-        return str(self.data.get("nitrado_token") or "")
+        wert = str(self.data.get("nitrado_token") or "")
+        return "" if _ist_verschluesselt(wert) else wert        # ohne passenden Schluessel gibt es keinen Token
+
+    @property
+    def token_gesperrt(self) -> bool:
+        """Es ist ein Token hinterlegt, aber der Schluessel dazu fehlt oder passt nicht."""
+        return _ist_verschluesselt(self.data.get("nitrado_token"))
 
     @property
     def guild_ids(self) -> List[int]:
@@ -4904,6 +5090,8 @@ class ServerConnection:
         wuerde der Rueckfall Daten fremder Kunden liefern.
         """
         if key in self.data:
+            if key in _GEHEIM_FELDER and _ist_verschluesselt(self.data[key]):
+                return default                      # Schluessel fehlt: lieber nichts als den Geheimtext benutzen
             return self.data[key]
         if key in self._KEINE_RUECKFALL_SCHLUESSEL:
             return default
@@ -5056,9 +5244,18 @@ class ConnectionRegistry:
                     self._letzten_stand_merken()
             except (OSError, ValueError) as e:
                 raw = self._defekte_datei_retten(e)
-        self._conns = {str(sid): ServerConnection(data)
+        klartext = any(d.get(k) and not _ist_verschluesselt(d.get(k))
+                       for d in (raw or {}).values() if isinstance(d, dict) for k in _GEHEIM_FELDER)
+        self._conns = {str(sid): ServerConnection(_tresor.auf_dict(data))
                        for sid, data in (raw or {}).items()
                        if isinstance(data, dict)}
+        if klartext and _tresor.fernet is not None:
+            self.save()                             # einmalig: vorhandene Zugangsdaten verschluesseln …
+            self._letzten_stand_merken()            # … auch in der .bak-Fassung
+        gesperrt = sum(1 for c in self._conns.values() if c.token_gesperrt)
+        if gesperrt:
+            log.error(f"[TOKEN] {gesperrt} Nitrado-Token nicht lesbar: {_tresor.hinweis or 'der Schluessel passt nicht'}. "
+                      f"Die Daten bleiben unveraendert gespeichert – mit dem richtigen Schluessel laufen sie nach einem Neustart wieder.")
         if not self._conns and self._migrate_from_config():
             self.save()
 
@@ -5095,7 +5292,7 @@ class ConnectionRegistry:
 
     def save(self, *, strict: bool = False) -> None:
         try:
-            _json_sicher_schreiben(CONNECTIONS_FILE, {sid: c.data for sid, c in self._conns.items()})
+            _json_sicher_schreiben(CONNECTIONS_FILE, {sid: _tresor.zu_dict(c.data) for sid, c in self._conns.items()})
         except OSError as e:
             log.error(f"[CONN] {CONNECTIONS_FILE} nicht schreibbar: {e}")
             if strict:
@@ -16070,19 +16267,23 @@ def _mission_datei_pfad(conn: ServerConnection, dateiname: str) -> Optional[str]
         return None
     if "/" in dateiname:
         return f"{mission.rstrip('/')}/{dateiname}"
-    for entry in conn.ftp.list_dir(mission):
-        if entry.split("/")[-1].lower() == dateiname.lower():
-            return entry
-    return f"{mission.rstrip('/')}/{dateiname}"
+    # Gefundene Namen gelten fuenf Minuten, sonst listet jedes Tool den Ordner fuer jede Datei neu. Nur Treffer
+    # so lange: „gibt es nicht“ gilt nur zehn Sekunden und beim Schreiben gar nicht (sonst entstuende die Datei
+    # doppelt in anderer Schreibweise). Ist ein gemerkter Name weg, raeumt _tool_datei_lesen_sync auf.
+    merk = getattr(conn, "_mission_namen", None)
+    if (not merk or merk[0] is not conn.ftp or merk[1] != mission
+            or time.monotonic() - merk[2] > (300 if dateiname.lower() in merk[3] else 10)):
+        merk = (conn.ftp, mission, time.monotonic(),
+                {e.split("/")[-1].lower(): e for e in reversed(conn.ftp.list_dir(mission))})
+        conn._mission_namen = merk
+    return merk[3].get(dateiname.lower()) or f"{mission.rstrip('/')}/{dateiname}"
 
 
 async def _tools_datei_lesen(conn: ServerConnection, dateiname: str,
                              loop) -> Tuple[Optional[str], str]:
-    """('ok'|'missing'|'error'|'kein_mission_ordner', Inhalt oder None)."""
-    pfad = _mission_datei_pfad(conn, dateiname)
-    if not pfad or conn.ftp is None:
-        return None, "kein_mission_ordner"
-    return await loop.run_in_executor(None, conn.ftp.read_file_ex, pfad)
+    """('ok'|'missing'|'error'|'kein_mission_ordner', Inhalt oder None). Komplett im Executor: auch die
+    Pfadsuche spricht mit dem FTP-Server und hielte sonst den Event-Loop fuer alle an."""
+    return await loop.run_in_executor(None, _tool_datei_lesen_sync, conn, dateiname)
 
 
 def _tool_datei_lesen_sync(conn: ServerConnection, dateiname: str) -> Tuple[Optional[str], str]:
@@ -16094,10 +16295,19 @@ def _tool_datei_lesen_sync(conn: ServerConnection, dateiname: str) -> Tuple[Opti
     pfad = _mission_datei_pfad(conn, dateiname)
     if not pfad or conn.ftp is None:
         return None, "kein_mission_ordner"
-    return conn.ftp.read_file_ex(pfad)
+    inhalt, status = conn.ftp.read_file_ex(pfad)
+    if status == "missing" and "/" not in dateiname and getattr(conn, "_mission_namen", None):
+        conn._mission_namen = None                  # umbenannt oder geloescht: einmal frisch nachsehen
+        neu = _mission_datei_pfad(conn, dateiname)
+        if neu and neu != pfad:
+            return conn.ftp.read_file_ex(neu)
+    return inhalt, status
 
 
 def _tool_datei_schreiben_sync(conn: ServerConnection, dateiname: str, inhalt: str) -> bool:
+    merk = getattr(conn, "_mission_namen", None)
+    if merk and dateiname.lower() not in merk[3]:
+        conn._mission_namen = None                  # vor dem Anlegen wirklich nachsehen
     pfad = _mission_datei_pfad(conn, dateiname)
     if not pfad or conn.ftp is None:
         return False
@@ -16127,17 +16337,14 @@ async def _tools_xml_lesen(conn: ServerConnection, dateiname: str, loop):
 
 async def _tools_datei_schreiben(conn: ServerConnection, dateiname: str,
                                  inhalt: str, loop) -> bool:
-    pfad = _mission_datei_pfad(conn, dateiname)
-    if not pfad or conn.ftp is None:
-        return False
-    return await loop.run_in_executor(None, conn.ftp.write_file, pfad, inhalt)
+    return await loop.run_in_executor(None, _tool_datei_schreiben_sync, conn, dateiname, inhalt)
 
 
 async def _tools_datei_loeschen(conn: ServerConnection, dateiname: str, loop) -> bool:
-    pfad = _mission_datei_pfad(conn, dateiname)
-    if not pfad or conn.ftp is None:
-        return False
-    return await loop.run_in_executor(None, conn.ftp.delete_file, pfad)
+    def job() -> bool:
+        pfad = _mission_datei_pfad(conn, dateiname)
+        return bool(pfad and conn.ftp is not None and conn.ftp.delete_file(pfad))
+    return await loop.run_in_executor(None, job)
 
 
 async def _tools_datei_schreiben_wenn(commit: bool, conn: ServerConnection, dateiname: str,
@@ -35812,6 +36019,13 @@ class ShopManager:
         """Schreibt pro Stück und Classname einen Area-Eintrag (Pos=[X, Höhe, Nord]) –
         Bundles spawnen alle enthaltenen Items an derselben Koordinate.
         Gibt (ok, fehlermeldung, area_names) zurück. Erst NACH Erfolg Geld abbuchen!"""
+        ok, fehler, gruppen = await self.add_order_entries([(classnames, amount)], x, y, z)
+        return ok, fehler, (gruppen[0] if gruppen else [])
+
+    async def add_order_entries(self, positionen: List[Tuple[List[str], int]],
+                                x: float, y: float, z: float) -> Tuple[bool, str, List[List[str]]]:
+        """Wie add_purchase_entries fuer mehrere Positionen (Warenkorb) - alle in EINEM Schreibvorgang, also ganz oder
+        gar nicht. Gibt die area_names je Position zurueck."""
         path = self.effect_area_path()
         if not path:
             return (False,
@@ -35836,16 +36050,19 @@ class ShopManager:
                 radius = 1.0
             if radius.is_integer():
                 radius = int(radius)   # "Radius": 1 statt 1.0 – exakt wie das Referenz-Format
-            names: List[str] = []
-            for _ in range(amount):
-                for cn in classnames:
-                    name = f"{self.AREA_PREFIX}{uuid.uuid4().hex}"
-                    names.append(name)
-                    data[areas_key].append({
-                        "AreaName": name,
-                        "Type": cn,
-                        "Data": {"Pos": [float(x), float(y), float(z)], "Radius": radius},
-                    })
+            names: List[List[str]] = []
+            for classnames, amount in positionen:
+                gruppe: List[str] = []
+                for _ in range(amount):
+                    for cn in classnames:
+                        name = f"{self.AREA_PREFIX}{uuid.uuid4().hex}"
+                        gruppe.append(name)
+                        data[areas_key].append({
+                            "AreaName": name,
+                            "Type": cn,
+                            "Data": {"Pos": [float(x), float(y), float(z)], "Radius": radius},
+                        })
+                names.append(gruppe)
             ok = await self._write_json(path, data)
             if not ok:
                 return False, "FTP write failed – purchase cancelled, nothing was charged.", []
@@ -41316,12 +41533,21 @@ def _kauf_limit_sperre(service_id: str, name: str) -> asyncio.Lock:
     return _KAUF_LIMIT_SPERREN.setdefault((str(service_id), str(name).lower()), asyncio.Lock())
 
 
+def _kauf_guthaben_fehler(conn: "ServerConnection", total: int, wallet: int) -> _KaufFehler:
+    return _KaufFehler(
+        "guthaben",
+        f"❌ Du brauchst **{_fmt_money(total, conn)}**, dein Wallet hat nur **{_fmt_money(wallet, conn)}**.",
+        f"❌ You need **{_fmt_money(total, conn)}** but your wallet only has **{_fmt_money(wallet, conn)}**.",
+        wallet=wallet, total=total)
+
+
 def _kauf_pruefen(conn: "ServerConnection", gid: int, uid: int, item: str, amount: int,
                   rollen_ids: Optional[Set[int]], ort: Optional[str], x: Optional[float],
                   z: Optional[float], y: Optional[float], en: bool,
-                  gutschein: Optional[str] = None) -> Union[_KaufPlan, _KaufFehler]:
+                  gutschein: Optional[str] = None, guthaben: bool = True) -> Union[_KaufPlan, _KaufFehler]:
     """Alle Vorpruefungen eines Kaufs, ohne etwas zu veraendern. ``rollen_ids`` sind die Discord-Rollen des
-    Kaeufers auf dieser Guild (``None`` = Mitglied unbekannt: Rollen-Items bleiben dann gesperrt)."""
+    Kaeufers auf dieser Guild (``None`` = Mitglied unbekannt: Rollen-Items bleiben dann gesperrt).
+    ``guthaben=False``: nicht pruefen, ob das Geld reicht (der Warenkorb prueft die Summe)."""
     katalog = conn.catalog
     if katalog is None:
         return _KaufFehler("kein_katalog")
@@ -41400,12 +41626,8 @@ def _kauf_pruefen(conn: "ServerConnection", gid: int, uid: int, item: str, amoun
         return preis
     total = preis.total
     wallet, _bank = db.get_balance(gid, uid)
-    if wallet < total:
-        return _KaufFehler(
-            "guthaben",
-            f"❌ Du brauchst **{_fmt_money(total, conn)}**, dein Wallet hat nur **{_fmt_money(wallet, conn)}**.",
-            f"❌ You need **{_fmt_money(total, conn)}** but your wallet only has **{_fmt_money(wallet, conn)}**.",
-            wallet=wallet, total=total)
+    if guthaben and wallet < total:
+        return _kauf_guthaben_fehler(conn, total, wallet)
     return _KaufPlan(it, cls_list, int(amount), float(x), y_val, float(z), ort_label, total, wallet, preis,
                      rollen_ids=set(rollen_ids) if rollen_ids is not None else None, gratis=gratis)
 
@@ -41431,8 +41653,87 @@ async def _kauf_ausfuehren(conn: "ServerConnection", gid: int, uid: int, user_na
 
 async def _kauf_ausfuehren_innen(conn: "ServerConnection", gid: int, uid: int, user_name: str,
                                  plan: _KaufPlan) -> _KaufErgebnis:
-    """Liefert den vorgeprueften Kauf aus: erst in cfgEffectArea.json schreiben, dann abbuchen (atomar, bei
-    Fehlschlag Rollback), dann als ausstehend vormerken und im shop_log-Feed melden."""
+    return await _bestellung_ausfuehren(conn, gid, uid, user_name, [plan], plan.preis, plan.total)
+
+
+# ── Warenkorb: mehrere Items, ein Ort, eine Abbuchung ──
+_WAGEN_MAX_POSITIONEN = 25
+
+
+@dataclasses.dataclass
+class _Wagen:
+    plaene: List[_KaufPlan]
+    preis: _Preis                    # alles zusammengerechnet; der Gutschein gilt einmal fuer den ganzen Wagen
+    wallet: int
+
+
+def _wagen_pruefen(conn: "ServerConnection", gid: int, uid: int, positionen: List[Tuple[str, int]],
+                   rollen_ids: Optional[Set[int]], ort: Optional[str], x: Optional[float], z: Optional[float],
+                   y: Optional[float], en: bool, gutschein: Optional[str] = None,
+                   guthaben: bool = True) -> Union[_Wagen, _KaufFehler]:
+    """Prueft jede Position mit denselben Regeln wie einen Einzelkauf. Gleiche Items werden vorher zusammengezaehlt –
+    sonst liessen sich Hoechstmenge und Kauf-Limit umgehen, indem man dasselbe Item zweimal in den Wagen legt."""
+    katalog = conn.catalog
+    if katalog is None:
+        return _KaufFehler("kein_katalog")
+    if not positionen:
+        return _KaufFehler("leer", "❌ Dein Warenkorb ist leer.", "❌ Your cart is empty.")
+    mengen: Dict[str, Tuple[str, int]] = {}
+    for name, menge in positionen:
+        gefunden = katalog.find(name)
+        echt = str(gefunden["name"]) if gefunden else name
+        mengen[echt.lower()] = (echt, mengen.get(echt.lower(), (echt, 0))[1] + menge)
+    if len(mengen) > _WAGEN_MAX_POSITIONEN:
+        return _KaufFehler("zu_viele", f"❌ Höchstens {_WAGEN_MAX_POSITIONEN} verschiedene Items pro Bestellung.",
+                           f"❌ At most {_WAGEN_MAX_POSITIONEN} different items per order.")
+    plaene: List[_KaufPlan] = []
+    for name, menge in mengen.values():
+        plan = _kauf_pruefen(conn, gid, uid, name, menge, rollen_ids, ort, x, z, y, en, None, guthaben=False)
+        if isinstance(plan, _KaufFehler):
+            plan.daten = {**plan.daten, "item": name}
+            return plan
+        plaene.append(plan)
+    summe = sum(p.total for p in plaene)
+    preis = _Preis(liste=sum(p.preis.liste for p in plaene if p.preis))
+    preis.rabatt = sum(p.preis.rabatt for p in plaene if p.preis)
+    preis.gratis_menge = sum(p.preis.gratis_menge for p in plaene if p.preis)
+    preis.gratis_wert = sum(p.preis.gratis_wert for p in plaene if p.preis)
+    if gutschein and summe > 0:                   # kostet der Wagen nichts, bleibt der Gutschein unangetastet
+        g = _preis_berechnen(gid, None, summe, gutschein, en, uid)
+        if isinstance(g, _KaufFehler):
+            return g
+        preis.gutschein, preis.gutschein_abzug = g.gutschein, summe - g.total
+        # Den Abzug anteilig auf die Positionen verteilen, damit die Summe der Bestellungen dem Bezahlten entspricht.
+        rest, offen = preis.gutschein_abzug, summe
+        for p in plaene:
+            teil = rest * p.total // offen if offen else 0      # die letzte Position bekommt genau den Rest
+            rest, offen = rest - teil, offen - p.total
+            p.total -= teil
+    preis.total = sum(p.total for p in plaene)
+    wallet, _bank = db.get_balance(gid, uid)
+    if guthaben and wallet < preis.total:
+        return _kauf_guthaben_fehler(conn, preis.total, wallet)
+    return _Wagen(plaene, preis, wallet)
+
+
+async def _wagen_ausfuehren(conn: "ServerConnection", gid: int, uid: int, user_name: str, wagen: _Wagen) -> _KaufErgebnis:
+    """Ganz oder gar nicht. Items mit Kauf-Limit werden wie beim Einzelkauf je Item gesperrt und noch einmal geprueft;
+    immer in derselben Reihenfolge, damit sich zwei Bestellungen nicht gegenseitig blockieren."""
+    namen = sorted({str(p.item.get("name") or "").lower() for p in wagen.plaene if _item_limit(p.item) is not None})
+    async with contextlib.AsyncExitStack() as sperren:
+        for n in namen:
+            await sperren.enter_async_context(_kauf_limit_sperre(conn.service_id, n))
+        for p in wagen.plaene:
+            fehler = _kauf_limit_pruefen(conn.service_id, uid, p.item, p.rollen_ids, p.amount)
+            if fehler is not None:
+                return _KaufErgebnis(False, fehler.code, fehler.de, fehler.en)
+        return await _bestellung_ausfuehren(conn, gid, uid, user_name, wagen.plaene, wagen.preis, wagen.preis.total)
+
+
+async def _bestellung_ausfuehren(conn: "ServerConnection", gid: int, uid: int, user_name: str,
+                                 plaene: List[_KaufPlan], preis: Optional[_Preis], total: int) -> _KaufErgebnis:
+    """Liefert vorgepruefte Positionen (Einzelkauf oder Warenkorb, alle am selben Ort) aus: erst in cfgEffectArea.json
+    schreiben, dann abbuchen (atomar, bei Fehlschlag Rollback), dann als ausstehend vormerken und im shop_log-Feed melden."""
     # Auslieferung auf genau dem gewaehlten Server – hier wird nur noch geprueft, ob er einsatzbereit ist.
     if conn.api is None or conn.ftp is None:
         return _KaufErgebnis(
@@ -41445,22 +41746,31 @@ async def _kauf_ausfuehren_innen(conn: "ServerConnection", gid: int, uid: int, u
         return _KaufErgebnis(False, "shop_start",
                              "❌ Shop-System startet noch – bitte gleich noch einmal versuchen.",
                              "❌ Shop system is still starting up – try again in a moment.")
-    it, cls_list, amount, total = plan.item, plan.cls_list, plan.amount, plan.total
-    x, y_val, z = plan.x, plan.y, plan.z
+    x, y_val, z = plaene[0].x, plaene[0].y, plaene[0].z
 
     # 1. Erst in cfgEffectArea.json schreiben ...
-    ok, err, area_names = await conn.shop.add_purchase_entries(cls_list, amount, x, y_val, z)
+    if len(plaene) == 1:
+        ok, err, namen = await conn.shop.add_purchase_entries(plaene[0].cls_list, plaene[0].amount, x, y_val, z)
+        gruppen = [namen]
+    else:
+        ok, err, gruppen = await conn.shop.add_order_entries([(p.cls_list, p.amount) for p in plaene], x, y_val, z)
+    area_names = [n for g in gruppen for n in g]
     if not ok:
         return _KaufErgebnis(False, "lieferung", err, err)
 
     # 2. ... dann den Gutschein reservieren und Geld abbuchen (beides atomar). Bei Fehlschlag: Rollback
-    code = plan.preis.gutschein if plan.preis else None
+    code = preis.gutschein if preis else None
     gutschein_ok = db.gutschein_einloesen(gid, code, uid, "shop") if code else True
     # Gratis-Kaeufe aus dem Gluecksrad: atomar verbrauchen. Reicht es nicht mehr (zweiter Kauf zur selben Zeit), wird der
     # Kauf abgebrochen statt stillschweigend zum vollen Preis berechnet.
-    genommen = (db.rad_gratis_verbrauchen(gid, conn.service_id, uid, str(it.get("name") or ""), plan.gratis)
-                if (plan.gratis and gutschein_ok) else [])
-    gratis_ok = genommen is not None
+    genommen: List[Dict[str, Any]] = []
+    gratis_ok = True
+    for p in plaene:
+        if not (p.gratis and gutschein_ok and gratis_ok):
+            continue
+        stueck = db.rad_gratis_verbrauchen(gid, conn.service_id, uid, str(p.item.get("name") or ""), p.gratis)
+        gratis_ok = stueck is not None
+        genommen += stueck or []
     if not gutschein_ok or not gratis_ok or not db.try_spend_wallet(gid, uid, total):
         if code and gutschein_ok:
             db.gutschein_freigeben(gid, code, uid)
@@ -41492,10 +41802,10 @@ async def _kauf_ausfuehren_innen(conn: "ServerConnection", gid: int, uid: int, u
                                  "Please start the purchase again.", wallet=wallet)
         return _KaufErgebnis(False, "guthaben", wallet=wallet)
 
-    # 3. Kauf als pending speichern
-    purchase_id = db.create_purchase(
-        conn.service_id, gid, uid, user_name, it["name"], "+".join(cls_list),
-        amount, total, x, y_val, z, area_names)
+    # 3. Kauf als pending speichern (je Position ein Eintrag: Limits und Bestellliste zaehlen pro Item)
+    ids = [db.create_purchase(conn.service_id, gid, uid, user_name, p.item["name"], "+".join(p.cls_list),
+                              p.amount, p.total, x, y_val, z, g) for p, g in zip(plaene, gruppen)]
+    purchase_id = ids[0]
 
     # 4. Auto-Restart oder Hinweis auf nächsten Neustart
     auto_restart = bool(conn.get("auto_restart_after_purchase", False))
@@ -41508,22 +41818,35 @@ async def _kauf_ausfuehren_innen(conn: "ServerConnection", gid: int, uid: int, u
     # 5. Kauf in den shop_log-Feed posten
     loc_url, near = _kauf_ort_info(conn, x, z)
     near_feed = (f"\n*({_ft(conn, 'Nahe', 'Near')} {near})*") if near else ""
+    wagen = len(plaene) > 1
     feed = discord.Embed(
         title=_ft(conn, "🛒 SHOP-KAUF", "🛒 SHOP PURCHASE"),
         description=_spruch_bot_zeile(gid, conn, "shop_log", "kauf",
-                                      {"player": f"<@{uid}>", "menge": str(amount), "item": str(it["name"]),
+                                      {"player": f"<@{uid}>", "menge": str(sum(p.amount for p in plaene)),
+                                       "item": _ft(conn, "Artikel", "items") if wagen else str(plaene[0].item["name"]),
                                        "preis": _fmt_money(total, conn), "ort": near or f"{x:.0f} / {z:.0f}",
                                        "coords": f"{x:.0f} / {z:.0f}", "nummer": str(purchase_id),
                                        "map_link": f"[{_ft(conn, 'Karte', 'Map')}]({loc_url})"}),
         color=0x3498DB)
+    if wagen:
+        zeilen, laenge = [], 0
+        for i, p in enumerate(plaene):
+            zeile = f"{p.amount}× {p.item['name']}"
+            laenge += len(zeile) + 1
+            if laenge > 980:                          # Discord erlaubt 1024 Zeichen je Feld
+                zeilen.append(f"… +{len(plaene) - i}")
+                break
+            zeilen.append(zeile)
+        feed.add_field(name=_ft(conn, "Warenkorb", "Cart"), value="\n".join(zeilen), inline=False)
     feed.add_field(name=_ft(conn, "Preis", "Price"), value=_fmt_money(total, conn), inline=True)
     feed.add_field(name=_ft(conn, "Ort", "Location"), value=f"[{x:.1f} / {z:.1f}]({loc_url}){near_feed}", inline=True)
-    rabatt_feed = _preis_zeile(plan.preis, conn, _feed_sprache(conn) == "en")
+    rabatt_feed = _preis_zeile(preis, conn, _feed_sprache(conn) == "en")
     if rabatt_feed:
         feed.add_field(name="🏷️", value=rabatt_feed, inline=False)
     feed.add_field(name="Status", value=_ft(conn, "⏳ ausstehend (spawnt nach dem Neustart)",
                                             "⏳ pending (spawns after restart)"), inline=False)
-    feed.set_footer(text=(f"{_ft(conn, 'Kauf', 'Purchase')} #{purchase_id} · " + "+".join(cls_list))[:100])
+    nummern = f"#{ids[0]}–#{ids[-1]}" if wagen else f"#{purchase_id} · " + "+".join(plaene[0].cls_list)
+    feed.set_footer(text=f"{_ft(conn, 'Kauf', 'Purchase')} {nummern}"[:100])
     await _post_feed(gid, "shop_log", feed, service_id=conn.service_id)
     return _KaufErgebnis(True, purchase_id=purchase_id, wallet=wallet, auto_restart=auto_restart, cooldown=cooldown)
 
@@ -42242,6 +42565,10 @@ def _asset_response(rel: str, fallback_text: str = "",
         data = _mit_versionsstempel(data)
     etag = f'"{_asset_digest(data)[:32]}"'
     kopf = {"Cache-Control": "no-cache, must-revalidate", "ETag": etag}
+    # Mit passender Pruefsumme in der Adresse (siehe _mit_versionsstempel) kann der Inhalt sich nie aendern: der Browser
+    # muss nicht mehr nachfragen. Passt sie nicht (alter Tab), bleibt es beim Nachfragen.
+    if request is not None and request.query.get("v") == etag[1:13]:
+        kopf["Cache-Control"] = "public, max-age=31536000, immutable"
     # Kennt der Browser die Fassung schon, reicht ein 304 ohne Inhalt.
     if request is not None and request.headers.get("If-None-Match") == etag:
         return web.Response(status=304, headers=kopf)
@@ -45177,7 +45504,10 @@ async def _dash_gate(request: web.Request, conn: Optional["ServerConnection"],
 # zurueck, was fuer Spam-Schutz unproblematisch ist.
 _DASH_RATE_LIMIT_LAST: Dict[Tuple[str, str], float] = {}
 _DASH_RATE_LIMIT_MAX_SECONDS = 15
-_DASH_RATE_LIMIT_ABBRUCH_SECONDS = 10
+# Normale Aktionen (alle Tools, Speichern, Abbrechen) sperren hoechstens so lange. Nur was ab 15 s anfragt,
+# behaelt seine laengere Sperre: Neustart/Stopp, Shop leeren, types.xml laden, Server-Dateien schreiben.
+_DASH_RATE_LIMIT_NORMAL_SECONDS = 5
+_DASH_RATE_LIMIT_ABBRUCH_SECONDS = 5
 # Ohne Aufraeumen waechst das Dict ueber Wochen/Monate unbegrenzt (jedes Konto
 # x jede Aktion bleibt fuer immer drin). Alle 500 Aufrufe abgelaufene
 # Eintraege wegwerfen statt eines eigenen Hintergrund-Tasks – reicht fuer den
@@ -45209,7 +45539,7 @@ def _dash_rate_limited(request: web.Request, action: str, seconds: float
     Erst NACH den Berechtigungspruefungen aufrufen, damit ein sowieso
     abgelehnter Versuch (403/409 etc.) keinen Cooldown verbraucht.
     """
-    seconds = min(seconds, _DASH_RATE_LIMIT_MAX_SECONDS)
+    seconds = min(seconds, _DASH_RATE_LIMIT_NORMAL_SECONDS if seconds < 15 else 15, _DASH_RATE_LIMIT_MAX_SECONDS)
     discord_id = _dash_rate_limit_key(request)
     if not discord_id:
         return None
@@ -45408,6 +45738,39 @@ async def api_admin_servers(request: web.Request) -> web.Response:
     return ok({"servers": out})
 
 
+_FREISCHALT_TASKS: Set["asyncio.Task[None]"] = set()
+
+
+def _freischaltung_einrichten(conn: Optional[ServerConnection]) -> None:
+    """Beim Freischalten den Server fertig einrichten, falls das bei der Token-Eingabe nicht ganz geklappt hat.
+
+    Registriert (und mit Schluessel verschluesselt) ist der Token schon, sobald der Kunde ihn eingetragen hat.
+    War Nitrado in dem Moment nicht erreichbar, fehlten aber FTP-Zugang und Karte – der Kunde haette den Token dann
+    noch einmal eingeben muessen. Laeuft im Hintergrund, damit das Freischalten nicht auf Nitrado wartet."""
+    if conn is None or not conn.token or (conn.api is not None and conn.ftp is not None and conn.discovered):
+        return
+
+    async def job() -> None:
+        try:
+            if not all(str(conn.get(k) or "").strip() for k in ("ftp_host", "ftp_user", "ftp_password")):
+                api = NitradoAPI(token=conn.token, service_id=conn.service_id,
+                                 base=conn.get("nitrado_api_base", "https://api.nitrado.net"))
+                try:
+                    info = await api.get_info()
+                finally:
+                    await api.close()
+                if info:
+                    _apply_gameserver_info(info, conn)
+                    connections.save()
+            await bot.init_nitrado(only=conn)
+            _panel_view_registrieren(conn)
+        except Exception as e:  # noqa: BLE001 – die Freischaltung selbst steht schon
+            log.warning(f"[CONN] {conn.name}: Einrichtung nach der Freischaltung fehlgeschlagen: {e}")
+    task = asyncio.get_running_loop().create_task(job())
+    _FREISCHALT_TASKS.add(task)
+    task.add_done_callback(_FREISCHALT_TASKS.discard)
+
+
 async def post_admin_server_guild(request: web.Request) -> web.Response:
     """Eine weitere Guild-ID einem Nitrado-Server HINZUFUEGEN, oder (leere
     Eingabe) ALLE bisherigen Zuordnungen entfernen - der Stift-Dialog in der
@@ -45461,6 +45824,7 @@ async def post_admin_server_guild(request: web.Request) -> web.Response:
             _ziel.data["guild_ids_requested"] = aktuelle
             _ziel.data.pop("guild_id_requested", None)   # Alt-Schluessel raeumen
             connections.save()
+    _freischaltung_einrichten(_ziel)
 
     # Zuordnung heißt Freischaltung – die Befehle sollen sofort dort stehen.
     ids = _configured_guild_ids()
@@ -45531,6 +45895,7 @@ async def post_admin_server_status(request: web.Request) -> web.Response:
     _ziel.data.pop("guild_id_requested", None)
     _ziel.data["kunden_stufe"] = stufe
     connections.save()
+    _freischaltung_einrichten(_ziel)
 
     ids = _configured_guild_ids()
     if gid not in ids:
@@ -46151,7 +46516,9 @@ async def api_options(request: web.Request) -> web.Response:
             out["own_service_id"] = None
         return ok(out)
     out["map_name"] = conn.get("map_name")
-    out["token_masked"] = conn.masked_token()
+    out["token_da"] = bool(conn.token)
+    out["token_gesperrt"] = conn.token_gesperrt
+    out["token_verschluesselt"] = _tresor.fernet is not None
     out["guild_ids_requested"] = [str(g) for g in conn.guild_ids_requested]
     return ok(out)
 
@@ -46168,9 +46535,14 @@ async def api_options_token_reveal(request: web.Request) -> web.Response:
         return err(_BESITZER_GEWECHSELT, 403)
     if not _token_sichtbar(sess, conn):
         return err("Gäste dürfen den Nitrado-Token nicht einsehen.", 403)
+    if not conn.token:
+        return err("Der Token ist gerade nicht lesbar – der Schlüssel auf dem Bot-Server fehlt oder passt nicht."
+                   if conn.token_gesperrt else "Kein Token registriert.", 409)
     _audit_add("dashboard", _audit_actor(sess), "Nitrado-Token eingeblendet",
                conn.name)
-    return ok({"token": conn.token})
+    antwort = ok({"token": conn.token})
+    antwort.headers["Cache-Control"] = "no-store"
+    return antwort
 
 
 async def post_options_token(request: web.Request) -> web.Response:
@@ -46232,8 +46604,7 @@ async def post_options_token(request: web.Request) -> web.Response:
         await bot.init_nitrado(force=True, only=conn)
     except Exception as e:  # noqa: BLE001
         return err(f"Token gespeichert, Neueinrichtung fehlgeschlagen: {e}", 500)
-    return ok({"token_masked": conn.masked_token(),
-               "message": "Token geändert und neu eingerichtet."})
+    return ok({"message": "Token ersetzt und neu eingerichtet."})
 
 
 async def post_token(request: web.Request) -> web.Response:
@@ -59493,6 +59864,35 @@ def _spieler_rabatte(ctx: Dict[str, Any]) -> List[Dict[str, Any]]:
     return out
 
 
+def _wagen_positionen(data: Dict[str, Any], en: bool) -> Union[List[Tuple[str, int]], str]:
+    """``items`` [{item, amount}] aus dem Body – oder eine Fehlermeldung."""
+    roh = data.get("items")
+    if not isinstance(roh, list) or len(roh) > 200:
+        return "Ungültiger Warenkorb." if not en else "Invalid cart."
+    out: List[Tuple[str, int]] = []
+    for e in roh:
+        name, menge = (str(e.get("item") or "").strip(), e.get("amount", 1)) if isinstance(e, dict) else ("", 0)
+        if not name or isinstance(menge, bool) or not isinstance(menge, int) or not 1 <= menge <= 1_000_000:
+            return "Ungültige Menge." if not en else "Invalid amount."
+        out.append((name, menge))
+    return out
+
+
+def _kauf_fehler_antwort(plan: _KaufFehler, gid: int, en: bool) -> web.Response:
+    text = _klartext(plan.text(en))
+    if plan.code == "rolle":
+        guild = bot.get_guild(gid)
+        namen = []
+        for r in plan.daten.get("role_ids", []):
+            rolle = guild.get_role(int(r)) if guild is not None else None
+            namen.append(rolle.name if rolle is not None else r)
+        text = (f"Dafür brauchst du eine dieser Rollen: {', '.join(namen)}" if not en
+                else f"You need one of these roles: {', '.join(namen)}")
+        if plan.daten.get("item"):
+            text = f"{plan.daten['item']}: {text}"
+    return err(text, 402 if plan.code == "guthaben" else 400, code=plan.code, item=plan.daten.get("item"))
+
+
 async def post_me_quote(request: web.Request) -> web.Response:
     """Endpreis VORAB (mit Rollen-Rabatt und optionalem Gutschein) fuer den Kauf-Dialog - veraendert nichts."""
     ctx, denied = await _spieler_ctx(request)
@@ -59504,6 +59904,16 @@ async def post_me_quote(request: web.Request) -> web.Response:
     if denied is not None:
         return denied
     art, name = str(data.get("art") or ""), str(data.get("item") or "")
+    if art == "wagen":
+        positionen = _wagen_positionen(data, en)
+        if isinstance(positionen, str):
+            return err(positionen, 400)
+        # Ort 0/0: hier zaehlt nur der Preis, alle uebrigen Regeln (Rolle, Hoechstmenge, Limit) gelten wie beim Kauf.
+        wagen = _wagen_pruefen(conn, gid, ctx["uid"], positionen, ctx["rollen"], None, 0.0, 0.0, None, en,
+                               str(data.get("gutschein") or "").strip() or None, guthaben=False)
+        if isinstance(wagen, _KaufFehler):
+            return _kauf_fehler_antwort(wagen, gid, en)
+        return ok({**_preis_view(wagen.preis, conn, en), "reicht": wagen.wallet >= wagen.preis.total})
     try:
         menge = int(data.get("amount" if art == "shop" else "restarts", 1)) if art != "role" else 1
     except (TypeError, ValueError):
@@ -59720,16 +60130,7 @@ async def post_me_shop_buy(request: web.Request) -> web.Response:
     gutschein = str(data.get("gutschein") or "").strip() or None
     plan = _kauf_pruefen(conn, gid, uid, str(data.get("item") or ""), amount, ctx["rollen"], ort, x, z, y, en, gutschein)
     if isinstance(plan, _KaufFehler):
-        text = _klartext(plan.text(en))
-        if plan.code == "rolle":
-            guild = bot.get_guild(gid)
-            namen = []
-            for r in plan.daten.get("role_ids", []):
-                rolle = guild.get_role(int(r)) if guild is not None else None
-                namen.append(rolle.name if rolle is not None else r)
-            text = (f"Dafür brauchst du eine dieser Rollen: {', '.join(namen)}" if not en
-                    else f"You need one of these roles: {', '.join(namen)}")
-        return err(text, 402 if plan.code == "guthaben" else 400, code=plan.code)
+        return _kauf_fehler_antwort(plan, gid, en)
     res = await _kauf_ausfuehren(conn, gid, uid, str(ctx["name"]), plan)
     if not res.ok:
         if res.code == "guthaben":
@@ -59750,6 +60151,50 @@ async def post_me_shop_buy(request: web.Request) -> web.Response:
                "link": loc_url, "near": near, "auto_restart": res.auto_restart,
                "preis_zeile": _klartext(_preis_zeile(plan.preis, conn, en) or ""),
                "ort_gespeichert": gespeichert})
+
+
+async def post_me_shop_cart(request: web.Request) -> web.Response:
+    """Warenkorb kaufen: alle Positionen an EINEN Ort, eine Abbuchung – ganz oder gar nicht."""
+    ctx, denied = await _spieler_ctx(request)
+    if denied is not None:
+        return denied
+    data = await body(request)
+    conn, gid, uid, en = ctx["conn"], ctx["gid"], ctx["uid"], _spieler_en(request, ctx["sess"], data)
+    denied = _dash_rate_limited(request, "me.shop.buy", 3)
+    if denied is not None:
+        return denied
+    positionen = _wagen_positionen(data, en)
+    if isinstance(positionen, str):
+        return err(positionen, 400)
+    ort = str(data.get("ort") or "").strip() or None
+    x, z = _anzahl_oder_none(data.get("x")), _anzahl_oder_none(data.get("z"))
+    if any(v is not None and not math.isfinite(v) for v in (x, z)):
+        return err("Ungültige Koordinaten." if not en else "Invalid coordinates.", 400)
+    speichern_als = str(data.get("speichern_als") or "").strip()
+    if speichern_als and not _ORTE_NAME_RE.match(speichern_als):
+        return err("Ungültiger Ortsname." if not en else "Invalid location name.", 400)
+    wagen = _wagen_pruefen(conn, gid, uid, positionen, ctx["rollen"], ort, x, z, None, en,
+                           str(data.get("gutschein") or "").strip() or None)
+    if isinstance(wagen, _KaufFehler):
+        return _kauf_fehler_antwort(wagen, gid, en)
+    res = await _wagen_ausfuehren(conn, gid, uid, str(ctx["name"]), wagen)
+    if not res.ok:
+        if res.code == "guthaben":
+            return _kauf_fehler_antwort(_kauf_guthaben_fehler(conn, wagen.preis.total, res.wallet), gid, en)
+        status = 503 if res.code in ("kein_ftp", "shop_start") else (409 if res.code in ("gutschein", "gratis", "limit") else 500)
+        return err(_klartext(res.text(en)), status, code=res.code)
+    p = wagen.plaene[0]
+    gespeichert = None
+    if speichern_als:
+        gespeichert = await _dash_run(db.ort_speichern, gid, conn.service_id, uid, speichern_als,
+                                      p.x, p.z, "dashboard", _ORTE_SPEICHER_MAX)
+    loc_url, near = _kauf_ort_info(conn, p.x, p.z)
+    return ok({"positionen": [{"item": q.item["name"], "amount": q.amount, "total_text": _spieler_geld(conn, q.total)}
+                              for q in wagen.plaene],
+               "total_text": _spieler_geld(conn, wagen.preis.total), "wallet_text": _spieler_geld(conn, res.wallet),
+               "x": round(p.x, 1), "z": round(p.z, 1), "ort_label": _klartext(p.ort_label or ""),
+               "link": loc_url, "near": near, "auto_restart": res.auto_restart,
+               "preis_zeile": _klartext(_preis_zeile(wagen.preis, conn, en) or ""), "ort_gespeichert": gespeichert})
 
 
 def _anzahl_oder_none(v: Any) -> Optional[float]:
@@ -60194,8 +60639,33 @@ def _make_get(kind: str, dash_cat: str):
             names, cat, key = await _read(kind, conn)
         except Exception as e:  # noqa: BLE001
             return err(f"Nitrado nicht erreichbar: {e}", 502)
-        return ok({"names": names, "category": cat, "key": key})
+        antwort = {"names": names, "category": cat, "key": key}
+        if kind == "banlist":
+            antwort["info"] = _ban_angaben(conn, names)
+        return ok(antwort)
     return handler
+
+
+def _ban_angaben(conn: ServerConnection, names: List[str]) -> Dict[str, Dict[str, Any]]:
+    """Grund, Zeitpunkt und Urheber je gebanntem Namen, soweit bekannt. Banns direkt aus dem
+    Nitrado-Webinterface haben keine Angaben und fehlen deshalb hier."""
+    lokal = {str(k).lower(): v for k, v in _bans_of(conn).items() if isinstance(v, dict)}
+    aus: Dict[str, Dict[str, Any]] = {}
+    for n in names:
+        v = lokal.get(n.lower())
+        if v:
+            aus[n] = {k: v[k] for k in ("reason", "banned_by", "banned_at", "expires_at") if v.get(k)}
+    return aus
+
+
+def _ban_angaben_entfernen(conn: ServerConnection, player: str) -> bool:
+    """Lokale Zusatzangaben loeschen. Bliebe ein altes ``expires_at`` stehen, hoebe die Temp-Unban-Schleife
+    einen spaeteren, dauerhaften Bann desselben Namens wieder auf."""
+    eimer = _bans_of(conn)
+    alt = [k for k in eimer if str(k).lower() == player.lower()]
+    for k in alt:
+        eimer.pop(k, None)
+    return bool(alt)
 
 
 def _make_add(kind: str, dash_cat: str):
@@ -60224,8 +60694,12 @@ def _make_add(kind: str, dash_cat: str):
                 return err(msg or "Speichern fehlgeschlagen.", 502)
             if kind == "banlist":
                 grund = str(data.get("reason") or data.get("grund") or "").strip()[:500]
-                await _ban_log_senden(conn, "perm", [player], grund or "Dashboard",
-                                      "Dashboard · " + _audit_actor(_sess_get(request)))
+                von = "Dashboard · " + _audit_actor(_sess_get(request))
+                _ban_angaben_entfernen(conn, player)
+                _bans_of(conn)[player] = {"name": player, "reason": grund or "Dashboard", "banned_by": von,
+                                          "banned_at": datetime.now(timezone.utc).isoformat()}
+                cfg.save_bans()
+                await _ban_log_senden(conn, "perm", [player], grund or "Dashboard", von)
         return ok({"names": names})
     return handler
 
@@ -60252,6 +60726,8 @@ def _make_remove(kind: str, dash_cat: str):
             if not good:
                 return err(msg or "Speichern fehlgeschlagen.", 502)
             if kind == "banlist":
+                if _ban_angaben_entfernen(conn, player):
+                    cfg.save_bans()
                 await _ban_log_senden(conn, "unban", [player], "",
                                       "Dashboard · " + _audit_actor(_sess_get(request)))
         return ok({"names": new})
@@ -61824,12 +62300,42 @@ async def _schutz_header(_request: web.Request, response: web.StreamResponse) ->
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
 
 
+_GZIP_TYPEN = ("application/json", "application/javascript", "text/javascript", "text/css", "text/html", "text/plain",
+               "text/xml", "application/xml", "image/svg+xml")
+_GZIP_ASSETS: Dict[str, bytes] = {}          # ETag -> gepackte Frontend-Datei (aendert sich nur mit einem Update)
+
+
+@web.middleware
+async def _gzip_middleware(request: web.Request, handler):
+    """Textantworten gepackt ausliefern: app.js und die Datei-Ausgaben der Tools schrumpfen auf einen Bruchteil."""
+    resp = await handler(request)
+    if (not isinstance(resp, web.Response) or resp.prepared or not isinstance(resp.body, bytes) or len(resp.body) < 1400
+            or resp.content_type not in _GZIP_TYPEN or "Content-Encoding" in resp.headers
+            or "gzip" not in request.headers.get("Accept-Encoding", "").lower()
+            or request.path == "/api/options/token"):      # Zugangsdaten nie zusammen mit anderem packen
+        return resp
+    roh, etag = resp.body, resp.headers.get("ETag") or ""
+    gepackt = _GZIP_ASSETS.get(etag) if etag else None
+    if gepackt is None:
+        def packen() -> bytes:
+            return gzip.compress(roh, 9 if etag else 5, mtime=0)
+        gepackt = packen() if len(roh) < 32 * 1024 else await asyncio.get_running_loop().run_in_executor(None, packen)
+        if etag:
+            if len(_GZIP_ASSETS) > 40:
+                _GZIP_ASSETS.clear()
+            _GZIP_ASSETS[etag] = gepackt
+    resp.body = gepackt
+    resp.headers["Content-Encoding"] = "gzip"
+    resp.headers["Vary"] = "Accept-Encoding"
+    return resp
+
+
 def build_app() -> web.Application:
     # 8 MB statt aiohttps Vorgabe von 1 MB: ein vollstaendiger Katalog aus der
     # types.xml (~1700 Items) liegt als eingerueckte Importdatei darueber. Ohne
     # die Anhebung verschluckt ``body()`` den 413 zu einem leeren Dict und der
     # Import meldete faelschlich "keine Item-Liste".
-    app = web.Application(middlewares=[_dash_auth_middleware],
+    app = web.Application(middlewares=[_gzip_middleware, _dash_auth_middleware],
                           client_max_size=8 * 1024 * 1024)
     app.on_response_prepare.append(_schutz_header)
     r = app.router
@@ -61869,6 +62375,7 @@ def build_app() -> web.Application:
     r.add_post("/api/me/kredit/zahlen", post_me_kredit_zahlen)
     r.add_get("/api/me/shop", api_me_shop)
     r.add_post("/api/me/shop/buy", post_me_shop_buy)
+    r.add_post("/api/me/shop/cart", post_me_shop_cart)
     r.add_post("/api/me/quote", post_me_quote)
     r.add_get("/api/me/roles", api_me_roles)
     r.add_post("/api/me/roles/buy", post_me_roles_buy)
@@ -62859,6 +63366,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "7669dcb4c7cef2b712482e6d94f94e4a3498a23f60d9bc68d046728b9b420267",
     ),
     "styles.css": (
+        "8a6b5a55234e89bb8f309c5b4328c1e3f792e118bc3c17d571cf283113293319",
         "544bc0fa23393c73295964347bac10ccd5ab4e23b39ae8d1def69f4dd5926ab4",
         "e6c4e72b52ce3ae68336b3414d75e5b3eb26b460b836eb3da00eb612e262c72d",
         "6d1149b018811dbe7575d015e75f0d490ce8bf9b2b5ba2934af91abe0f0f6579",
@@ -62923,6 +63431,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "3e8f3446b769d3d35f95bf691ffdf82beebbaff95872170c285fb2869780f93f",
     ),
     "app.js": (
+        "79ca960722919b198e4b7025cf42427145af7e1589953783f7ad1ad8f1b23d91",
         "472441a5f1c6995403f39669fd7e95f02fe3a1d0ef7fc8b74e4ee0b4546c9836",
         "4925acc2d033828f701fd6f14b68b920575a9efe1121e42dbe0d01d6e78951ac",
         "414ce43ff15bcfac33b250162ae2fb06266f3b7a9d718ffcde7cb117e948976a",
@@ -63289,6 +63798,9 @@ def _start_kennung_ausgeben() -> None:
             return f"nicht lesbar ({e})"
 
     hier = os.path.dirname(os.path.abspath(__file__))
+    _tresor.laden()
+    print("   Zugangsdaten:        " + ("verschluesselt gespeichert" if _tresor.fernet is not None
+                                        else f"UNVERSCHLUESSELT gespeichert – {_tresor.hinweis}"))
     print("── Laufende Fassung ──────────────────────────────────")
     for name in ("bot.py", "log_parser.py", "embedded_assets.py"):
         pfad = os.path.join(hier, name)
