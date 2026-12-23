@@ -58,7 +58,8 @@ def test_orte_liegen_in_der_welt(monkeypatch):
 
 def test_naechster_ort_fuer_feed_texte():
     assert bot._nearest_location(10441, 10669, "Nasdara") == "Dashtabad"
-    assert bot._nearest_location(100, 100, "Nasdara") is None       # weiter als 1500 m von jeder Stadt
+    assert bot._nearest_location(100, 100, "Nasdara") == "Sar-e Band"       # kleiner Ort, 1163 m entfernt
+    assert bot._nearest_location(-5000, -5000, "Nasdara") is None           # weiter als 1500 m von jedem Ort
 
 
 def test_kacheln_satellit_und_papierkarte(monkeypatch):

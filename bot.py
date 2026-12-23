@@ -930,6 +930,12 @@ FEED_TYPES: Dict[str, Dict[str, Any]] = {
     # (ce_events_<key>_enabled je Server).
     "ce_events":          {"label": "CE-Events",             "gruppe": "Bot",
                            "emoji": "🚁", "farbe": 0x2E86C1},
+    # Meldung, sobald im Shop ein zeitlich begrenztes Angebot startet (siehe api_shop_angebot).
+    "shop_offer":         {"label": "Shop-Angebote",         "gruppe": "Bot",
+                           "emoji": "🏷️", "farbe": 0xE91E63},
+    # Jeden Sonntag 19 Uhr (Zeitzone des Servers) die Bestenliste der Woche, siehe _wochenrueckblick_fuer.
+    "weekly_recap":       {"label": "Wochenrückblick",       "gruppe": "Bot",
+                           "emoji": "🏆", "farbe": 0xF1C40F},
 }
 
 # Offline-Waechter („Server am Laufen halten“), siehe DayZBot._offline_waechter.
@@ -3377,13 +3383,16 @@ _MAP_LOCATIONS: Dict[str, List[Tuple[str, float, float]]] = {
 }
 
 def _nearest_location(x: float, y: float, map_name: str = "ChernarusPlus") -> Optional[str]:
-    """Gibt den Namen des nächsten Orts zurück (max. 1500 m Radius)."""
-    locs = _MAP_LOCATIONS.get(map_name, _MAP_LOCATIONS["ChernarusPlus"])
-    if not locs:
-        return None
-    nearest = min(locs, key=lambda l: (l[1] - x) ** 2 + (l[2] - y) ** 2)
-    dist = ((nearest[1] - x) ** 2 + (nearest[2] - y) ** 2) ** 0.5
-    return nearest[0] if dist <= 1500 else None
+    """Name des naechsten Orts (max. 1500 m) aus derselben genauen Ortsliste, die auch die Karte im Dashboard zeigt.
+    Huegel und Gewaesser nur, wenn kein richtiger Ort in der Naehe ist."""
+    orte = [(l["name"], (l["x"] - x) ** 2 + (l["z"] - y) ** 2, l["t"] in _ORT_NEBENSACHE)
+            for l in _locations(_canonical_map_name(map_name) or map_name)]
+    orte = [o for o in orte if o[1] <= 1500 ** 2]
+    return min(orte, key=lambda o: (o[2], o[1]))[0] if orte else None
+
+
+_ORT_NEBENSACHE = ("hill", "marine")
+
 
 # Kanonischer Map-Name -> Pfad-Baustein der iZurvive-Adresse.
 _IZURVIVE_MAP_SLUG = {
@@ -3720,7 +3729,7 @@ _FEED_SYMBOL: Dict[str, str] = {
     "flag_raise": "flag", "flag_lower": "flagunten", "combat_log": "rennen", "rage_quit": "wut",
     "killstreak": "pokal", "admin_action": "zone", "shop_log": "cart", "economy_log": "coin", "restart": "clock",
     "server_restart": "re", "adm_download": "laden", "rpt_download": "log", "alt_account": "doppelt",
-    "abandoned_bases": "ruine", "ce_events": "heli",
+    "abandoned_bases": "ruine", "ce_events": "heli", "shop_offer": "tag", "weekly_recap": "pokal",
 }
 _SYMBOL_IDS: Dict[str, int] = {}        # Symbol -> Emoji-ID bei Discord (leer = noch nicht geladen)
 _SYMBOL_RE = re.compile("(" + "|".join(sorted(map(re.escape, _SYMBOL_EMOJI), key=len, reverse=True)) + ")\ufe0f?")
@@ -5022,6 +5031,8 @@ class ServerConnection:
         # Kunde die Sicherungen eines fremden Servers sehen und
         # zurueckspielen koennen.
         "backups",
+        # Aufgaben (Tag/Woche/Monat) und der Stand des Wochenrueckblicks gehoeren genau einem Server.
+        "tagesaufgaben", "wochenrueckblick_zuletzt", "geschenke_aus",
         # Ban-/Whitelist-Feld auf dem Nitrado-Server: erbt ein Kunde hier die
         # Kategorie oder den Settings-Key eines anderen, liest und beschreibt
         # der Bot auf SEINEM Server das falsche Einstellungsfeld.
@@ -6044,8 +6055,10 @@ _POLL_GRUND_EN: List[Tuple["re.Pattern[str]", str]] = [
 
 def _poll_grund_anzeige(conn: ServerConnection, grund: str) -> str:
     """Den Poll-Grund in der Feed-Sprache des Servers darstellen (unbekannte Texte bleiben unveraendert)."""
-    if _feed_sprache(conn) != "en" or not grund:
-        return grund
+    return _poll_grund_en(grund) if _feed_sprache(conn) == "en" else grund
+
+
+def _poll_grund_en(grund: str) -> str:
     for muster, en in _POLL_GRUND_EN:
         m = muster.match(grund)
         if m:
@@ -6860,6 +6873,10 @@ class DayZBot(discord.Client):
             announcement_scheduler.start()
         if not self.abandoned_bases_digest.is_running():
             self.abandoned_bases_digest.start()
+        if not self.wochenrueckblick.is_running():
+            self.wochenrueckblick.start()
+        if not self.aufgaben_pruefung.is_running():
+            self.aufgaben_pruefung.start()
 
     async def init_nitrado(self, force: bool = False,
                            only: Optional[ServerConnection] = None):
@@ -7502,6 +7519,33 @@ class DayZBot(discord.Client):
 
     @betreiber_backup.before_loop
     async def _before_betreiber_backup(self):
+        await self.wait_until_ready()
+
+    # ── Aufgaben: fertige automatisch gutschreiben ──
+    @tasks.loop(minutes=1)
+    async def aufgaben_pruefung(self):
+        for conn in connections.all():
+            try:
+                await _aufgaben_auszahlen(conn, time.time())
+            except Exception as e:  # noqa: BLE001 - ein Kunde darf nie alle anderen stoppen
+                log.error(f"[AUFGABEN] Fehler bei {conn.service_id}: {e}")
+
+    @aufgaben_pruefung.before_loop
+    async def _before_aufgaben_pruefung(self):
+        await self.wait_until_ready()
+
+    # ── Wochenrueckblick (Feed „weekly_recap“) ──
+    @tasks.loop(minutes=10)
+    async def wochenrueckblick(self):
+        await asyncio.get_running_loop().run_in_executor(None, db.aktion_aufraeumen)
+        for conn in connections.all():
+            try:
+                await _wochenrueckblick_fuer(conn, time.time())
+            except Exception as e:  # noqa: BLE001 - ein Kunde darf nie alle anderen stoppen
+                log.error(f"[WOCHE] Fehler bei {conn.service_id}: {e}")
+
+    @wochenrueckblick.before_loop
+    async def _before_wochenrueckblick(self):
         await self.wait_until_ready()
 
     # ── Abandoned Bases: periodischer Sammelbericht ──
@@ -9800,7 +9844,7 @@ class DayZBot(discord.Client):
                 await self._spielzeit_auszahlen(conn, gids_ev, ev["player"], dauer_s)
 
             elif t in ("unconscious", "conscious", "emote"):
-                await self._aktion_auszahlen(conn, gids_ev, ev.get("player") or "", t)
+                await self._aktion_auszahlen(conn, gids_ev, ev.get("player") or "", t, ev)
 
             elif t == "kill_env":
                 ursache = (_stichwort(ev.get("cause"), _URSACHE_TODE)
@@ -9825,14 +9869,14 @@ class DayZBot(discord.Client):
                         ev.get("item") or "").lower():
                     schluessel = "build"
                 await self._aktion_auszahlen(conn, gids_ev, ev.get("player") or "",
-                                             schluessel or "build")
+                                             schluessel or "build", ev)
 
             elif t == "kill_pvp":
                 killer = ev.get("killer") or ""
                 victim = ev.get("victim") or ""
                 await loop.run_in_executor(
                     None, db.record_kill, sid, killer, ev.get("killer_id"),
-                    victim, ev.get("victim_id"), ev.get("weapon"), ev.get("distance"))
+                    victim, ev.get("victim_id"), ev.get("weapon"), ev.get("distance"), _ev_ort(conn, ev))
                 for nm, key in ((killer, "killer_id"), (victim, "victim_id")):
                     pid = ev.get(key)
                     if nm and pid and pid != "Unbekannt":
@@ -9865,7 +9909,7 @@ class DayZBot(discord.Client):
 
     async def _aktion_auszahlen(self, conn: Optional[ServerConnection],
                                 gids_ev: List[Optional[int]], name: str,
-                                schluessel: str) -> None:
+                                schluessel: str, ev: Optional[Dict[str, Any]] = None) -> None:
         """Bucht den in action_economy hinterlegten Betrag fuer EINE Aktion
         (siehe _AKTIONS_ECONOMY_SCHLUESSEL) beim betroffenen Spieler - nur
         wenn er in der jeweiligen Guild verlinkt ist, genau wie beim
@@ -9874,6 +9918,9 @@ class DayZBot(discord.Client):
         noetig. Betrag 0 (Default) tut nichts, kein DB-Zugriff."""
         if not name:
             return
+        if conn is not None and schluessel in _AUFGABEN_GEZAEHLT and _aufgaben_einstellungen(conn)["enabled"]:
+            await asyncio.get_running_loop().run_in_executor(None, db.aktion_zaehlen, conn.service_id, name, schluessel,
+                                                               None, _ev_ort(conn, ev) if ev else None)
         aktionen = (conn.get("action_economy", {}) if conn is not None
                    else cfg.config.get("action_economy", {})) or {}
         try:
@@ -32866,7 +32913,8 @@ class EconomyDB:
                 victim_name TEXT,
                 victim_id   TEXT,
                 weapon      TEXT,
-                distance    REAL)""")
+                distance    REAL,
+                ort         TEXT)""")
             # Discord-User ↔ Ingame-Name(n) - seit dem Mehrfach-Account-Umbau
             # pro User mehrere Namen moeglich (Server-Limit siehe
             # max_linked_accounts), ein Name bleibt aber weiterhin nur EINEM
@@ -33005,6 +33053,27 @@ class EconomyDB:
                 day          TEXT    NOT NULL,
                 seconds      INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (guild_id, service_id, ingame_name, day))""")
+            # Aufgaben: was ein Spieler an einem Tag (UTC) getan hat (nur Aktionen, die sonst nirgends gezaehlt werden) ...
+            c.execute("""CREATE TABLE IF NOT EXISTS aktion_tage (
+                service_id  TEXT    NOT NULL,
+                ingame_name TEXT    NOT NULL COLLATE NOCASE,
+                day         TEXT    NOT NULL,
+                art         TEXT    NOT NULL,
+                ort         TEXT    NOT NULL DEFAULT '',
+                anzahl      INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (service_id, ingame_name, day, art, ort))""")
+            # ... und welche Belohnung schon abgeholt ist; day = Tag, Woche oder Monat (siehe _aufgaben_zeitraum). "wer" ist das Discord-Konto UND jeder verknuepfte Name: ein
+            # umgehaengter Ingame-Name bringt dieselbe Belohnung nicht noch einmal.
+            c.execute("""CREATE TABLE IF NOT EXISTS aufgaben_erledigt (
+                service_id TEXT NOT NULL,
+                day        TEXT NOT NULL,
+                aufgabe    TEXT NOT NULL,
+                wer        TEXT NOT NULL COLLATE NOCASE,
+                ts         REAL NOT NULL,
+                PRIMARY KEY (service_id, day, aufgabe, wer))""")
+            c.execute("""CREATE TABLE IF NOT EXISTS spieler_einstellungen (
+                user_id   INTEGER PRIMARY KEY,
+                liefer_dm INTEGER NOT NULL DEFAULT 1)""")
             # Gluecksrad: Zustand je Spieler (gespeicherte Drehungen, letzte Gratis-Drehung, Spielzeit-Ausgangsstand) und Verlauf.
             c.execute("""CREATE TABLE IF NOT EXISTS rad_spieler (
                 guild_id        INTEGER NOT NULL,
@@ -33171,6 +33240,9 @@ class EconomyDB:
             c.execute("ALTER TABLE sessions ADD COLUMN connect_log_ts TEXT")
             log.info("[ECON] Tabelle 'sessions' um connect_log_ts ergänzt "
                      "(genauere Spielzeit-Berechnung aus den ADM-Zeitstempeln).")
+        spalten_kills = {r["name"] for r in c.execute("PRAGMA table_info(kills)")}
+        if spalten_kills and "ort" not in spalten_kills:
+            c.execute("ALTER TABLE kills ADD COLUMN ort TEXT")          # Ort des Kills, fuer Aufgaben wie „nahe Brena“
         for tabelle in ("kills", "sessions", "purchases"):
             spalten = {r["name"] for r in c.execute(f"PRAGMA table_info({tabelle})")}
             if not spalten or "service_id" in spalten:
@@ -33499,16 +33571,16 @@ class EconomyDB:
     def create_purchase(self, service_id: str, guild_id: int, user_id: int,
                         user_name: str,
                         item_name: str, classname: str, amount: int, total_price: int,
-                        x: float, y: float, z: float, area_names: List[str]) -> int:
+                        x: float, y: float, z: float, area_names: List[str], status: str = "pending") -> int:
         with self._lock:
             cur = self._conn.execute(
                 """INSERT INTO purchases
                    (service_id, guild_id, user_id, user_name, item_name, classname,
                     amount, total_price, x, y, z, area_names, status, created_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'pending',?)""",
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (str(service_id or ""), guild_id, user_id, user_name, item_name,
                  classname, amount,
-                 total_price, x, y, z, json.dumps(area_names), time.time()))
+                 total_price, x, y, z, json.dumps(area_names), str(status), time.time()))
             self._conn.commit()
             return int(cur.lastrowid)
 
@@ -33824,6 +33896,151 @@ class EconomyDB:
         with self._lock:
             zeile = self._conn.execute(q, tuple(args)).fetchone()
         return int(zeile[0] or 0), (float(zeile[1]) if zeile[1] is not None else None)
+
+    def geschenke_anzahl(self, service_id: str, user_id: int, seit: float) -> int:
+        with self._lock:
+            return int(self._conn.execute("SELECT COUNT(*) AS n FROM purchases WHERE service_id=? AND user_id=? AND status='gift' "
+                                          "AND created_at>=?", (str(service_id), int(user_id), float(seit))).fetchone()["n"])
+
+    # ── Shop-Auswertung ──
+    def shop_statistik(self, service_id: str, seit: float, jetzt: float) -> Dict[str, Any]:
+        """Verkaeufe EINES Servers seit ``seit``: Summen, je Artikel und je Tag (UTC). Gewinne aus dem Gluecksrad und
+        eingeloeste Geschenke (Preis 0, Name mit Symbol davor) sind keine Verkaeufe und zaehlen nicht."""
+        wo = "service_id=? AND created_at>=? AND created_at<=? AND item_name NOT LIKE '🎡 %' AND item_name NOT LIKE '🎁 %'"
+        werte = (str(service_id or ""), float(seit), float(jetzt))
+        with self._lock:
+            summe = self._conn.execute(
+                f"SELECT COUNT(*) AS n, COALESCE(SUM(total_price),0) AS geld, COALESCE(SUM(amount),0) AS stueck, "
+                f"COUNT(DISTINCT user_id) AS kaeufer FROM purchases WHERE {wo}", werte).fetchone()
+            artikel = self._conn.execute(
+                f"SELECT item_name, SUM(amount) AS stueck, SUM(total_price) AS geld, COUNT(DISTINCT user_id) AS kaeufer, "
+                f"MAX(created_at) AS zuletzt FROM purchases WHERE {wo} GROUP BY item_name COLLATE NOCASE "
+                f"ORDER BY stueck DESC, geld DESC", werte).fetchall()
+            tage = self._conn.execute(
+                f"SELECT date(created_at,'unixepoch') AS tag, SUM(total_price) AS geld, SUM(amount) AS stueck "
+                f"FROM purchases WHERE {wo} GROUP BY tag", werte).fetchall()
+        return {"kaeufe": int(summe["n"]), "geld": int(summe["geld"]), "stueck": int(summe["stueck"]), "kaeufer": int(summe["kaeufer"]),
+                "artikel": [dict(r) for r in artikel], "tage": {str(r["tag"]): int(r["geld"] or 0) for r in tage}}
+
+    # ── Aufgaben ──
+    def aktion_zaehlen(self, service_id: str, name: str, art: str, jetzt: Optional[float] = None, ort: Optional[str] = None) -> None:
+        jetzt = time.time() if jetzt is None else jetzt
+        tag = time.strftime("%Y-%m-%d", time.gmtime(jetzt))
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO aktion_tage (service_id, ingame_name, day, art, ort, anzahl) VALUES (?,?,?,?,?,1) "
+                "ON CONFLICT(service_id, ingame_name, day, art, ort) DO UPDATE SET anzahl=anzahl+1",
+                (str(service_id), str(name), tag, str(art), str(ort or "")))
+            self._conn.commit()
+
+    def aktion_aufraeumen(self, jetzt: Optional[float] = None) -> None:
+        """Gebraucht wird hoechstens der laufende Monat (und kurz danach der letzte); Aelteres nach 40 Tagen weg."""
+        grenze = (time.time() if jetzt is None else jetzt) - 40 * 86400
+        with self._lock:
+            self._conn.execute("DELETE FROM aktion_tage WHERE day<?", (time.strftime("%Y-%m-%d", time.gmtime(grenze)),))
+            self._conn.execute("DELETE FROM aufgaben_erledigt WHERE ts<?", (grenze,))
+            self._conn.commit()
+
+    def aufgaben_stand(self, guild_id: int, service_id: str, namen: List[str], seit: float, jetzt: float) -> Dict[str, Any]:
+        """Was diese (verknuepften) Namen seit ``seit`` (Mitternacht UTC) geschafft haben: Aktionen je (Art, Ort), die Kills
+        einzeln (Opfer, Entfernung, Waffe, Ort; nie gegen eigene Namen) und die Spielzeit."""
+        sid, namen = str(service_id or ""), [str(n) for n in namen][:20]
+        von, bis = (time.strftime("%Y-%m-%d", time.gmtime(t)) for t in (seit, jetzt))
+        aus: Dict[str, Any] = {"aktionen": [], "kills": [], "sekunden": 0}
+        if not namen:
+            return aus
+        marken = ",".join("?" * len(namen))
+        with self._lock:
+            aus["aktionen"] = [(str(r["art"]), str(r["ort"]), int(r["n"])) for r in self._conn.execute(
+                f"SELECT art, ort, SUM(anzahl) AS n FROM aktion_tage WHERE service_id=? AND day>=? AND day<=? AND "
+                f"ingame_name IN ({marken}) GROUP BY art, ort", (sid, von, bis, *namen)).fetchall()]
+            aus["kills"] = [(str(r["victim_name"]).lower(), float(r["d"] or 0), str(r["weapon"] or "").lower(), str(r["ort"] or ""))
+                            for r in self._conn.execute(
+                f"SELECT victim_name, CAST(distance AS REAL) AS d, weapon, ort FROM kills WHERE service_id=? AND "
+                f"created_at>=? AND created_at<=? AND killer_name COLLATE NOCASE IN ({marken}) AND victim_name COLLATE NOCASE NOT IN ({marken})",
+                (sid, seit, jetzt, *namen, *namen)).fetchall()]
+        aus["sekunden"] = sum(t["seconds"] for t in self.playtime_summary(guild_id, sid, namen, jetzt, 31)["tage"] if t["day"] >= von)
+        return aus
+
+    def heute_aktiv(self, service_id: str, jetzt: float) -> Set[str]:
+        """Namen (klein geschrieben), bei denen sich heute eine Aufgabe bewegt haben kann – nur die muss man pruefen."""
+        sid, tag = str(service_id), time.strftime("%Y-%m-%d", time.gmtime(jetzt))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT ingame_name AS n FROM aktion_tage WHERE service_id=? AND day=? "
+                "UNION SELECT ingame_name FROM playtime_days WHERE service_id=? AND day=? AND seconds>0 "
+                "UNION SELECT ingame_name FROM sessions WHERE service_id=? "
+                "UNION SELECT killer_name FROM kills WHERE service_id=? AND created_at>=? AND created_at<=?",
+                (sid, tag, sid, tag, sid, sid, jetzt - jetzt % 86400, jetzt)).fetchall()
+        return {str(r["n"]).lower() for r in rows if r["n"]}
+
+    def kill_waffen(self, service_id: str) -> List[str]:
+        """Waffennamen, wie sie im Log dieses Servers stehen, haeufigste zuerst."""
+        with self._lock:
+            return [str(r["weapon"]) for r in self._conn.execute(
+                "SELECT weapon, COUNT(*) AS n FROM kills WHERE service_id=? AND weapon IS NOT NULL AND weapon NOT IN ('','?') "
+                "GROUP BY weapon COLLATE NOCASE ORDER BY n DESC LIMIT 80", (str(service_id),)).fetchall()]
+
+    def links_der_guild(self, guild_id: int) -> Dict[int, List[str]]:
+        """Alle verknuepften Ingame-Namen je Discord-Konto."""
+        aus: Dict[int, List[str]] = {}
+        with self._lock:
+            for r in self._conn.execute("SELECT user_id, ingame_name FROM links WHERE guild_id=?", (int(guild_id),)).fetchall():
+                aus.setdefault(int(r["user_id"]), []).append(str(r["ingame_name"]))
+        return aus
+
+    def aufgaben_erledigt(self, service_id: str, tag: str, wer: List[str]) -> Set[str]:
+        with self._lock:
+            return {str(r["aufgabe"]) for r in self._conn.execute(
+                f"SELECT DISTINCT aufgabe FROM aufgaben_erledigt WHERE service_id=? AND day=? AND wer IN ({','.join('?' * len(wer))})",
+                (str(service_id), tag, *wer)).fetchall()}
+
+    def aufgabe_abholen(self, service_id: str, tag: str, aufgabe: str, wer: List[str], jetzt: float) -> bool:
+        """Atomar als abgeholt markieren. False = war schon jemand (dasselbe Konto oder einer der Namen)."""
+        with self._lock:
+            try:
+                self._conn.executemany("INSERT INTO aufgaben_erledigt (service_id, day, aufgabe, wer, ts) VALUES (?,?,?,?,?)",
+                                       [(str(service_id), tag, aufgabe, w, jetzt) for w in dict.fromkeys(x.lower() for x in wer)])
+                self._conn.commit()
+                return True
+            except sqlite3.IntegrityError:
+                self._conn.rollback()
+                return False
+
+    # ── Wochenrueckblick ──
+    def woche_statistik(self, guild_id: int, service_id: str, seit: float, jetzt: float) -> Dict[str, Any]:
+        sid, tag = str(service_id or ""), time.strftime("%Y-%m-%d", time.gmtime(seit))
+        with self._lock:
+            schuetzen = self._conn.execute(
+                "SELECT killer_name AS name, COUNT(*) AS n FROM kills WHERE service_id=? AND created_at>=? AND created_at<=? "
+                "AND killer_name<>'' AND killer_name<>victim_name GROUP BY killer_name COLLATE NOCASE ORDER BY n DESC, MIN(created_at) LIMIT 3",
+                (sid, seit, jetzt)).fetchall()
+            weit = self._conn.execute(
+                "SELECT killer_name AS name, victim_name AS opfer, weapon, CAST(distance AS REAL) AS d FROM kills WHERE service_id=? "
+                "AND created_at>=? AND created_at<=? AND CAST(distance AS REAL)>0 ORDER BY d DESC LIMIT 1", (sid, seit, jetzt)).fetchone()
+            kills = self._conn.execute("SELECT COUNT(*) AS n FROM kills WHERE service_id=? AND created_at>=? AND created_at<=?",
+                                       (sid, seit, jetzt)).fetchone()["n"]
+            aktiv = self._conn.execute(
+                "SELECT ingame_name AS name, SUM(seconds) AS s FROM playtime_days WHERE guild_id=? AND service_id=? AND day>=? "
+                "GROUP BY ingame_name COLLATE NOCASE HAVING s>0 ORDER BY s DESC LIMIT 3", (guild_id, sid, tag)).fetchall()
+            spieler = self._conn.execute("SELECT COUNT(DISTINCT ingame_name COLLATE NOCASE) AS n FROM playtime_days WHERE guild_id=? "
+                                         "AND service_id=? AND day>=? AND seconds>0", (guild_id, sid, tag)).fetchone()["n"]
+            neu = self._conn.execute("SELECT COUNT(*) AS n FROM player_roster WHERE guild_id=? AND service_id=? AND first_seen>=? "
+                                     "AND first_seen<=?", (guild_id, sid, seit, jetzt)).fetchone()["n"]
+        return {"schuetzen": [dict(r) for r in schuetzen], "weit": dict(weit) if weit else None, "kills": int(kills),
+                "aktiv": [dict(r) for r in aktiv], "spieler": int(spieler), "neu": int(neu)}
+
+    # ── Einstellungen eines Spielers ──
+    def liefer_dm(self, user_id: int) -> bool:
+        with self._lock:
+            r = self._conn.execute("SELECT liefer_dm FROM spieler_einstellungen WHERE user_id=?", (int(user_id),)).fetchone()
+        return True if r is None else bool(r["liefer_dm"])
+
+    def liefer_dm_setzen(self, user_id: int, an: bool) -> None:
+        with self._lock:
+            self._conn.execute("INSERT INTO spieler_einstellungen (user_id, liefer_dm) VALUES (?,?) "
+                               "ON CONFLICT(user_id) DO UPDATE SET liefer_dm=excluded.liefer_dm", (int(user_id), int(bool(an))))
+            self._conn.commit()
 
     def pending_purchases(self, created_before: Optional[float] = None,
                           guild_id: Optional[int] = None,
@@ -34250,7 +34467,7 @@ class EconomyDB:
     # ── Kill-Statistiken ──────────────────────────────────────
     def record_kill(self, service_id: str, killer_name: str, killer_id: Optional[str],
                     victim_name: str, victim_id: Optional[str],
-                    weapon: Optional[str], distance: Any):
+                    weapon: Optional[str], distance: Any, ort: Optional[str] = None):
         try:
             dist: Optional[float] = float(str(distance).replace(",", "."))
         except (TypeError, ValueError):
@@ -34258,9 +34475,9 @@ class EconomyDB:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO kills (service_id, created_at, killer_name, killer_id, "
-                "victim_name, victim_id, weapon, distance) VALUES (?,?,?,?,?,?,?,?)",
+                "victim_name, victim_id, weapon, distance, ort) VALUES (?,?,?,?,?,?,?,?,?)",
                 (str(service_id or ""), time.time(), killer_name, killer_id,
-                 victim_name, victim_id, weapon, dist))
+                 victim_name, victim_id, weapon, dist, ort))
             self._conn.commit()
 
     def player_stats(self, service_id: str, name: str) -> Optional[Dict]:
@@ -36305,6 +36522,7 @@ class ShopManager:
                                  service_id=self.conn.service_id)
             return
         db.mark_delivered(ids)
+        _hintergrund(_liefer_nachrichten(self.conn, rows))
         for r in rows:
             embed = discord.Embed(
                 title=_ft(self.conn, "📦 GELIEFERT", "📦 DELIVERED"),
@@ -36317,6 +36535,118 @@ class ShopManager:
             embed.set_footer(text=_ft(self.conn, f"Kauf #{r['id']}", f"Purchase #{r['id']}"))
             await _post_feed(int(r["guild_id"]), "shop_log", embed,
                              service_id=self.conn.service_id)
+
+
+_HINTERGRUND: Set["asyncio.Task[Any]"] = set()
+
+
+def _hintergrund(coro: Any) -> None:
+    """Beiwerk starten, auf das niemand warten soll. Die Referenz haelt den Task am Leben, bis er fertig ist."""
+    task = asyncio.get_running_loop().create_task(coro)
+    _HINTERGRUND.add(task)
+    task.add_done_callback(_HINTERGRUND.discard)
+
+
+async def _spieler_dm(uid: int, embed: discord.Embed) -> bool:
+    """Private Nachricht an einen Spieler, sofern er sie nicht abgestellt hat. Geschlossene DMs sind kein Fehler."""
+    if not db.liefer_dm(uid):
+        return False
+    try:
+        user = bot.get_user(uid) or await bot.fetch_user(uid)
+        await user.send(embed=_mit_symbolen(embed))
+        return True
+    except Exception as e:  # noqa: BLE001 – Forbidden, unbekanntes Konto, Discord gerade nicht erreichbar
+        log.debug(f"[DM] {uid}: {type(e).__name__}")
+        return False
+
+
+def _dm_englisch(uid: int, conn: "ServerConnection") -> bool:
+    return (_sprache_von({"id": str(uid)}) or _feed_sprache(conn)) == "en"
+
+
+async def _liefer_nachrichten(conn: "ServerConnection", rows: List[Any]) -> None:
+    """Jedem Kaeufer EINE Nachricht mit allem, was gerade gespawnt ist – je Lieferort ein Abschnitt."""
+    je_user: Dict[int, List[Any]] = {}
+    for r in rows:
+        je_user.setdefault(int(r["user_id"]), []).append(r)
+    for uid, liste in je_user.items():
+        en = _dm_englisch(uid, conn)
+        orte: Dict[Tuple[float, float], List[str]] = {}
+        for r in liste:
+            orte.setdefault((round(float(r["x"] or 0), 1), round(float(r["z"] or 0), 1)), []).append(f"{r['amount']}× {r['item_name']}")
+        e = discord.Embed(title="📦 Your order has arrived" if en else "📦 Deine Bestellung ist da", color=0x2ECC71,
+                          description=f"{'Server' if en else 'Server'}: **{conn.name}**")
+        for (x, z), teile in list(orte.items())[:10]:
+            link, near = _kauf_ort_info(conn, x, z)
+            text = "\n".join(teile[:15]) + (f"\n… +{len(teile) - 15}" if len(teile) > 15 else "")
+            e.add_field(name=f"{'Location' if en else 'Ort'}: {near or f'{x:.0f} / {z:.0f}'}"[:256],
+                        value=f"{text[:850]}\n[{x:.0f} / {z:.0f}]({link})", inline=False)
+        e.set_footer(text="You can turn these messages off in the player area under Balance." if en
+                     else "Abschalten kannst du diese Nachrichten im Spielerbereich unter Kontostand.")
+        await _spieler_dm(uid, e)
+        await asyncio.sleep(0.5)                     # Discord mag keine Schwemme
+
+
+# ── Wochenrueckblick ──
+_WOCHE_STUNDE = 19                  # sonntags, Zeitzone des Servers
+_WOCHE_NACHHOLEN = 24 * 3600        # war der Bot aus, wird bis Montagabend nachgeholt
+
+
+def _woche_termin(jetzt: float, zone: str) -> Tuple[float, float, str]:
+    """(Beginn, Ende, Datum) der zuletzt abgeschlossenen Woche: Sonntag 19 Uhr bis Sonntag 19 Uhr."""
+    lokal = datetime.fromtimestamp(jetzt, ZoneInfo(zone))
+    ende = (lokal - timedelta(days=(lokal.weekday() + 1) % 7)).replace(hour=_WOCHE_STUNDE, minute=0, second=0, microsecond=0)
+    if ende > lokal:
+        ende -= timedelta(days=7)
+    return (ende - timedelta(days=7)).timestamp(), ende.timestamp(), ende.strftime("%Y-%m-%d")
+
+
+def _wochenrueckblick_embed(conn: "ServerConnection", d: Dict[str, Any], von: float, bis: float) -> discord.Embed:
+    def esc(n: Any) -> str:
+        return discord.utils.escape_markdown(str(n))
+
+    def dauer(sek: float) -> str:
+        return f"{int(sek) // 3600} h {int(sek) % 3600 // 60} min"
+    platz = ("🥇", "🥈", "🥉")
+    e = discord.Embed(title=_ft(conn, "🏆 WOCHENRÜCKBLICK", "🏆 WEEKLY RECAP"), color=0xF1C40F,
+                      description=f"**{esc(conn.name)}**\n<t:{int(von)}:d> – <t:{int(bis)}:d>")
+    if d["schuetzen"]:
+        e.add_field(name=_ft(conn, "Beste Schützen", "Top shooters"), inline=False, value="\n".join(
+            f"{platz[i]} **{esc(r['name'])}** · {r['n']} {'Kill' if r['n'] == 1 else 'Kills'}" for i, r in enumerate(d["schuetzen"])))
+    if d["weit"]:
+        waffe = str(d["weit"]["weapon"] or "").strip()
+        e.add_field(name=_ft(conn, "Weitester Schuss", "Longest shot"), inline=False,
+                    value=f"**{esc(d['weit']['name'])}** · {d['weit']['d']:.0f} m" + (f" · {esc(waffe)}" if waffe and waffe != "?" else ""))
+    if d["aktiv"]:
+        e.add_field(name=_ft(conn, "Am längsten gespielt", "Most time played"), inline=False, value="\n".join(
+            f"{platz[i]} **{esc(r['name'])}** · {dauer(r['s'])}" for i, r in enumerate(d["aktiv"])))
+    e.add_field(name=_ft(conn, "Spieler", "Players"), value=str(d["spieler"]), inline=True)
+    e.add_field(name=_ft(conn, "Neu dabei", "New players"), value=str(d["neu"]), inline=True)
+    e.add_field(name=_ft(conn, "PvP-Kills", "PvP kills"), value=str(d["kills"]), inline=True)
+    return e
+
+
+async def _wochenrueckblick_fuer(conn: "ServerConnection", jetzt: float) -> bool:
+    """Den faelligen Rueckblick posten. Je Discord-Server einzeln: Spielzeit und Neuzugaenge sind je Guild gespeichert."""
+    feeds = {g: cfg.feed_settings(int(g), "weekly_recap", conn.service_id) for g in conn.guild_ids}
+    gids = [g for g, feed in feeds.items() if feed and feed.get("enabled", True)]
+    if not gids:
+        return False
+    zone, _quelle = await _server_zeitzone(conn)
+    von, bis, datum = _woche_termin(jetzt, zone)
+    if jetzt - bis > _WOCHE_NACHHOLEN or str(conn.get("wochenrueckblick_zuletzt") or "") == datum:
+        return False
+    gesendet, spaeter = False, False
+    for gid in gids:
+        d = await asyncio.get_running_loop().run_in_executor(None, db.woche_statistik, int(gid), conn.service_id, von, bis)
+        if not d["kills"] and not d["aktiv"]:
+            continue                                            # eine leere Woche meldet niemand
+        ok_, grund = await _post_feed(gid, "weekly_recap", _wochenrueckblick_embed(conn, d, von, bis), service_id=conn.service_id)
+        gesendet = gesendet or ok_
+        spaeter = spaeter or (not ok_ and grund == "discord_http_error")
+    if gesendet or not spaeter:                                 # nur bei einer Discord-Stoerung in 10 Minuten noch einmal
+        _conn_store(conn, "wochenrueckblick_zuletzt", datum)
+    return gesendet
 
 
 class RentalManager:
@@ -38252,6 +38582,9 @@ def _shop_line(it: Dict) -> str:
         if len(inhalt) > 60:
             inhalt = inhalt[:57] + "…"
         extra = f"Bundle: {inhalt}, " if len(gruppen) > 1 else f"{inhalt}, "
+    angebot = _item_angebot(it)
+    if angebot:
+        extra = f"🏷️ −{angebot['prozent']} % <t:{int(angebot['bis'])}:R>, " + extra
     return (f"• **{name}** — {_fmt_money(int(it.get('price', 0)))} "
             f"*({extra}max {int(it.get('max_amount_per_buy', 1))}/buy)*")
 
@@ -38793,11 +39126,11 @@ def _bester_rabatt(gid: int, rollen_ids: Set[int], preis: int,
     regeln = [{"role_id": int(r["role_id"]), "typ": r["typ"], "betrag": int(r["betrag"])} for r in db.rabatt_liste(gid)]
     regeln.extend(item_regeln or [])
     for r in regeln:
-        if int(r["role_id"]) not in rollen_ids:
+        if not r.get("angebot") and int(r["role_id"]) not in rollen_ids:
             continue
         a = _abzug(r["typ"], int(r["betrag"]), preis)
         if a > beste[0]:
-            beste = (a, {"role_id": int(r["role_id"]), "typ": r["typ"], "betrag": int(r["betrag"])})
+            beste = (a, {"role_id": int(r["role_id"]), "typ": r["typ"], "betrag": int(r["betrag"]), "angebot": bool(r.get("angebot"))})
     return beste
 
 
@@ -38894,7 +39227,9 @@ def _preis_zeile(p: Optional[_Preis], conn: "ServerConnection", en: bool) -> Opt
     if p.gratis_menge > 0:
         teile.append(f"🎡 {p.gratis_menge}× {'free (wheel of fortune)' if en else 'gratis (Glücksrad)'} −{_fmt_money(p.gratis_wert, conn)}")
     if p.rabatt > 0:
-        teile.append(f"{'Role discount' if en else 'Rollen-Rabatt'} −{_fmt_money(p.rabatt, conn)}")
+        art = (p.rabatt_regel or {}).get("angebot")
+        name = (("Offer", "Angebot") if art is True else ("Discounts", "Rabatte") if art == "gemischt" else ("Role discount", "Rollen-Rabatt"))
+        teile.append(f"{name[0 if en else 1]} −{_fmt_money(p.rabatt, conn)}")
     if p.gutschein and p.gutschein_abzug > 0:
         teile.append(f"{'Coupon' if en else 'Gutschein'} {p.gutschein} −{_fmt_money(p.gutschein_abzug, conn)}")
     return " · ".join(teile)
@@ -41621,7 +41956,7 @@ def _kauf_pruefen(conn: "ServerConnection", gid: int, uid: int, item: str, amoun
     # Preis pruefen (Vorpruefung, Abbuchung erst nach FTP-Erfolg): Gratis-Kaeufe aus dem Gluecksrad, Rollen-Rabatt, dann Gutschein
     gratis = _rad_gratis_fuer(conn, gid, uid, it, int(amount), rollen_ids)
     preis = _preis_berechnen(gid, rollen_ids, int(it.get("price", 0)) * int(amount), gutschein, en, uid,
-                             item_regeln=_item_rabatte(it), gratis_menge=gratis, gratis_wert=int(it.get("price", 0)) * gratis)
+                             item_regeln=_item_regeln(it), gratis_menge=gratis, gratis_wert=int(it.get("price", 0)) * gratis)
     if isinstance(preis, _KaufFehler):
         return preis
     total = preis.total
@@ -41696,6 +42031,8 @@ def _wagen_pruefen(conn: "ServerConnection", gid: int, uid: int, positionen: Lis
     summe = sum(p.total for p in plaene)
     preis = _Preis(liste=sum(p.preis.liste for p in plaene if p.preis))
     preis.rabatt = sum(p.preis.rabatt for p in plaene if p.preis)
+    arten = {bool((p.preis.rabatt_regel or {}).get("angebot")) for p in plaene if p.preis and p.preis.rabatt > 0}
+    preis.rabatt_regel = {"angebot": "gemischt" if len(arten) > 1 else arten.pop()} if arten else None
     preis.gratis_menge = sum(p.preis.gratis_menge for p in plaene if p.preis)
     preis.gratis_wert = sum(p.preis.gratis_wert for p in plaene if p.preis)
     if gutschein and summe > 0:                   # kostet der Wagen nichts, bleibt der Gutschein unangetastet
@@ -41716,7 +42053,8 @@ def _wagen_pruefen(conn: "ServerConnection", gid: int, uid: int, positionen: Lis
     return _Wagen(plaene, preis, wallet)
 
 
-async def _wagen_ausfuehren(conn: "ServerConnection", gid: int, uid: int, user_name: str, wagen: _Wagen) -> _KaufErgebnis:
+async def _wagen_ausfuehren(conn: "ServerConnection", gid: int, uid: int, user_name: str, wagen: _Wagen,
+                            geschenk: Optional["_Geschenk"] = None) -> _KaufErgebnis:
     """Ganz oder gar nicht. Items mit Kauf-Limit werden wie beim Einzelkauf je Item gesperrt und noch einmal geprueft;
     immer in derselben Reihenfolge, damit sich zwei Bestellungen nicht gegenseitig blockieren."""
     namen = sorted({str(p.item.get("name") or "").lower() for p in wagen.plaene if _item_limit(p.item) is not None})
@@ -41727,7 +42065,119 @@ async def _wagen_ausfuehren(conn: "ServerConnection", gid: int, uid: int, user_n
             fehler = _kauf_limit_pruefen(conn.service_id, uid, p.item, p.rollen_ids, p.amount)
             if fehler is not None:
                 return _KaufErgebnis(False, fehler.code, fehler.de, fehler.en)
+        if geschenk is not None:
+            return await _geschenk_ausfuehren(conn, gid, uid, user_name, wagen.plaene, wagen.preis, geschenk)
         return await _bestellung_ausfuehren(conn, gid, uid, user_name, wagen.plaene, wagen.preis, wagen.preis.total)
+
+
+def _bestellung_bezahlen(conn: "ServerConnection", gid: int, uid: int, plaene: List[_KaufPlan], preis: Optional[_Preis],
+                         total: int) -> Optional[_KaufErgebnis]:
+    """Gutschein reservieren, Gratis-Kaeufe verbrauchen und Geld abbuchen. None = bezahlt, sonst der Fehler – dann ist nichts
+    davon verbraucht."""
+    code = preis.gutschein if preis else None
+    gutschein_ok = db.gutschein_einloesen(gid, code, uid, "shop") if code else True
+    # Gratis-Kaeufe aus dem Gluecksrad: atomar verbrauchen. Reicht es nicht mehr (zweiter Kauf zur selben Zeit), wird der
+    # Kauf abgebrochen statt stillschweigend zum vollen Preis berechnet.
+    genommen: List[Dict[str, Any]] = []
+    gratis_ok = True
+    for p in plaene:
+        if not (p.gratis and gutschein_ok and gratis_ok):
+            continue
+        stueck = db.rad_gratis_verbrauchen(gid, conn.service_id, uid, str(p.item.get("name") or ""), p.gratis)
+        gratis_ok = stueck is not None
+        genommen += stueck or []
+    if gutschein_ok and gratis_ok and db.try_spend_wallet(gid, uid, total):
+        return None
+    if code and gutschein_ok:
+        db.gutschein_freigeben(gid, code, uid)
+    if genommen:
+        db.rad_gratis_zurueck(gid, conn.service_id, uid, genommen)
+    wallet, _bank = db.get_balance(gid, uid)
+    if not gutschein_ok:
+        return _KaufErgebnis(False, "gutschein", f"❌ Der Gutschein `{code}` gilt nicht mehr.",
+                             f"❌ The coupon `{code}` is no longer valid.", wallet=wallet)
+    if not gratis_ok:
+        return _KaufErgebnis(False, "gratis", "❌ Dein Gratis-Kauf aus dem Glücksrad ist nicht mehr verfügbar – nichts wurde "
+                             "abgebucht. Bitte den Kauf noch einmal starten.",
+                             "❌ Your free purchase from the wheel of fortune is no longer available – nothing was charged. "
+                             "Please start the purchase again.", wallet=wallet)
+    return _KaufErgebnis(False, "guthaben", wallet=wallet)
+
+
+# ── Geschenke ──
+# Der Kaeufer zahlt, der Beschenkte bekommt je Position einen offenen Gewinn (rad_gewinne, wie beim Gluecksrad) und loest ihn
+# selbst an einem Ort seiner Wahl ein. Grenzen: eigene Kauf-Limits und Rollen gelten wie beim Kauf, der Beschenkte braucht die
+# noetigen Rollen ebenfalls, hoechstens _GESCHENK_MAX_TAG Positionen in 24 Stunden.
+_GESCHENK_MAX_TAG = 10
+_GESCHENK_MAX_TEXT = 200
+
+
+@dataclasses.dataclass
+class _Geschenk:
+    uid: int
+    name: str
+    nachricht: str = ""
+
+
+def _geschenk_pruefen(conn: "ServerConnection", gid: int, uid: int, member: Any, plaene: List[_KaufPlan], en: bool) -> Optional[str]:
+    """Darf dieser Wagen an dieses Mitglied verschenkt werden? None = ja."""
+    if member.id == uid:
+        return "You cannot send a gift to yourself." if en else "Dir selbst kannst du nichts schenken."
+    if getattr(member, "bot", False):
+        return "Bots cannot receive gifts." if en else "Bots können keine Geschenke bekommen."
+    rollen = {r.id for r in getattr(member, "roles", [])}
+    for p in plaene:
+        name, noetig = str(p.item.get("name") or "?"), _item_role_ids(p.item)
+        if noetig and not (all if p.item.get("require_all_roles") else any)(r in rollen for r in noetig):
+            return (f"{member.display_name} does not have the role needed for “{name}”." if en
+                    else f"{member.display_name} hat nicht die nötige Rolle für „{name}“.")
+        if p.amount > _RAD_MAX_MENGE:
+            return (f"At most {_RAD_MAX_MENGE} of one item can be sent as a gift." if en
+                    else f"Von einem Item lassen sich höchstens {_RAD_MAX_MENGE} Stück verschenken.")
+        if not p.cls_list or not all(_RAD_KLASSE_RE.fullmatch(str(k)) for k in p.cls_list):
+            return f"“{name}” cannot be sent as a gift." if en else f"„{name}“ lässt sich nicht verschenken."
+    if db.geschenke_anzahl(conn.service_id, uid, time.time() - 86400) + len(plaene) > _GESCHENK_MAX_TAG:
+        return (f"You can send at most {_GESCHENK_MAX_TAG} gifts in 24 hours." if en
+                else f"Du kannst höchstens {_GESCHENK_MAX_TAG} Geschenke in 24 Stunden machen.")
+    if db.rad_gewinne_offen_anzahl(gid, conn.service_id, member.id) + len(plaene) > _RAD_MAX_OFFEN:
+        return (f"{member.display_name} still has too many unclaimed gifts and prizes." if en
+                else f"{member.display_name} hat noch zu viele nicht eingelöste Geschenke und Gewinne.")
+    return None
+
+
+async def _geschenk_ausfuehren(conn: "ServerConnection", gid: int, uid: int, user_name: str, plaene: List[_KaufPlan],
+                               preis: _Preis, geschenk: _Geschenk) -> _KaufErgebnis:
+    fehler = _bestellung_bezahlen(conn, gid, uid, plaene, preis, preis.total)
+    if fehler is not None:
+        return fehler
+    ids = []
+    for p in plaene:
+        name = str(p.item["name"])
+        ids.append(db.create_purchase(conn.service_id, gid, uid, user_name, name, "+".join(p.cls_list), p.amount, p.total,
+                                      0.0, 0.0, 0.0, [], status="gift"))
+        db.rad_gewinn_add(gid, conn.service_id, geschenk.uid, "klassen", name[:100],
+                          {"klassen": list(p.cls_list), "menge": p.amount, "geschenk_von": str(uid), "von_name": user_name[:80],
+                           "nachricht": geschenk.nachricht})
+    inhalt = "\n".join(f"{p.amount}× {p.item['name']}" for p in plaene[:15]) + (f"\n… +{len(plaene) - 15}" if len(plaene) > 15 else "")
+    feed = discord.Embed(title=_ft(conn, "🎁 GESCHENK", "🎁 GIFT"), color=0xE91E63,
+                         description=_ft(conn, f"<@{uid}> hat <@{geschenk.uid}> etwas geschenkt", f"<@{uid}> sent <@{geschenk.uid}> a gift"))
+    feed.add_field(name=_ft(conn, "Inhalt", "Contents"), value=inhalt[:1000], inline=False)
+    feed.add_field(name=_ft(conn, "Preis", "Price"), value=_fmt_money(preis.total, conn), inline=True)
+    await _post_feed(gid, "shop_log", feed, service_id=conn.service_id)
+    en = _dm_englisch(geschenk.uid, conn)
+    von = discord.utils.escape_markdown(user_name[:80])
+    e = discord.Embed(title="🎁 You received a gift" if en else "🎁 Du hast ein Geschenk bekommen", color=0xE91E63,
+                      description=(f"From **{von}** on **{conn.name}**" if en else f"Von **{von}** auf **{conn.name}**"))
+    e.add_field(name="Contents" if en else "Inhalt", value=inhalt[:1000], inline=False)
+    if geschenk.nachricht:
+        e.add_field(name="Message" if en else "Nachricht", value=discord.utils.escape_mentions(
+            discord.utils.escape_markdown(geschenk.nachricht))[:1000], inline=False)
+    e.add_field(name="Claim" if en else "Einlösen", value=(
+        "Use `/claim wheel prize` or the player area on the website – you choose where it spawns." if en else
+        "Mit `/claim wheel prize` oder im Spielerbereich der Webseite – du wählst, wo es spawnt."), inline=False)
+    _hintergrund(_spieler_dm(geschenk.uid, e))
+    wallet, _bank = db.get_balance(gid, uid)
+    return _KaufErgebnis(True, wallet=wallet, purchase_id=ids[0])
 
 
 async def _bestellung_ausfuehren(conn: "ServerConnection", gid: int, uid: int, user_name: str,
@@ -41759,23 +42209,8 @@ async def _bestellung_ausfuehren(conn: "ServerConnection", gid: int, uid: int, u
         return _KaufErgebnis(False, "lieferung", err, err)
 
     # 2. ... dann den Gutschein reservieren und Geld abbuchen (beides atomar). Bei Fehlschlag: Rollback
-    code = preis.gutschein if preis else None
-    gutschein_ok = db.gutschein_einloesen(gid, code, uid, "shop") if code else True
-    # Gratis-Kaeufe aus dem Gluecksrad: atomar verbrauchen. Reicht es nicht mehr (zweiter Kauf zur selben Zeit), wird der
-    # Kauf abgebrochen statt stillschweigend zum vollen Preis berechnet.
-    genommen: List[Dict[str, Any]] = []
-    gratis_ok = True
-    for p in plaene:
-        if not (p.gratis and gutschein_ok and gratis_ok):
-            continue
-        stueck = db.rad_gratis_verbrauchen(gid, conn.service_id, uid, str(p.item.get("name") or ""), p.gratis)
-        gratis_ok = stueck is not None
-        genommen += stueck or []
-    if not gutschein_ok or not gratis_ok or not db.try_spend_wallet(gid, uid, total):
-        if code and gutschein_ok:
-            db.gutschein_freigeben(gid, code, uid)
-        if genommen:
-            db.rad_gratis_zurueck(gid, conn.service_id, uid, genommen)
+    bezahlt = _bestellung_bezahlen(conn, gid, uid, plaene, preis, total)
+    if bezahlt is not None:
         rollback_ok = await conn.shop.remove_area_entries(area_names)   # Einträge zurückrollen
         if not rollback_ok:
             # Verwaiste Einträge würden bei jedem Neustart gratis spawnen → Admins warnen
@@ -41791,16 +42226,7 @@ async def _bestellung_ausfuehren(conn: "ServerConnection", gid: int, uid: int, u
                                 "orphaned entries, otherwise the items respawn on every restart."),
                 color=0xE67E22)
             await _post_feed(gid, "shop_log", warn, service_id=conn.service_id)
-        wallet, _bank = db.get_balance(gid, uid)
-        if not gutschein_ok:
-            return _KaufErgebnis(False, "gutschein", f"❌ Der Gutschein `{code}` gilt nicht mehr.",
-                                 f"❌ The coupon `{code}` is no longer valid.", wallet=wallet)
-        if not gratis_ok:
-            return _KaufErgebnis(False, "gratis", "❌ Dein Gratis-Kauf aus dem Glücksrad ist nicht mehr verfügbar – nichts wurde "
-                                 "abgebucht. Bitte den Kauf noch einmal starten.",
-                                 "❌ Your free purchase from the wheel of fortune is no longer available – nothing was charged. "
-                                 "Please start the purchase again.", wallet=wallet)
-        return _KaufErgebnis(False, "guthaben", wallet=wallet)
+        return bezahlt
 
     # 3. Kauf als pending speichern (je Position ein Eintrag: Limits und Bestellliste zaehlen pro Item)
     ids = [db.create_purchase(conn.service_id, gid, uid, user_name, p.item["name"], "+".join(p.cls_list),
@@ -42800,6 +43226,18 @@ _ANGREIFER_KEYS = {
     "kill_pvp": ("killer", "killer_position"),
     "damage":   ("attacker", "attacker_position"),
 }
+
+
+def _ev_ort(conn: Optional[ServerConnection], ev: Dict[str, Any]) -> Optional[str]:
+    """Der Ortsname, den auch der Feed zu diesem Ereignis nennt (bei Kills: wo das Opfer stand). None = nichts in der Naehe."""
+    if conn is None:
+        return None
+    try:
+        xz = _ev_position_xz(ev, conn.parser)
+        return _nearest_location(xz[0], xz[1], _aktuelle_karte(conn)) if xz else None
+    except Exception as e:  # noqa: BLE001 - der Ort ist Beiwerk: Kill, Belohnung und Kopfgeld muessen trotzdem gebucht werden
+        log.warning(f"[ORT] nicht bestimmbar: {type(e).__name__}: {e}")
+        return None
 
 
 def _ev_position_xz(ev: Dict[str, Any], parser: Any = None,
@@ -43892,6 +44330,8 @@ _AUDIT_LABELS = {
     ("POST", "/api/shop/reset"): "Shop-Katalog komplett geleert",
     ("POST", "/api/economy/money"): "Guthaben geändert",
     ("POST", "/api/economy/config"): "Economy-Einstellungen geändert",
+    ("POST", "/api/economy/aufgaben"): "Aufgaben geändert",
+    ("POST", "/api/shop/geschenke"): "Geschenke zwischen Spielern ein-/ausgeschaltet",
     ("POST", "/api/tools/globals"): "Globals Configurator gespeichert",
     ("POST", "/api/tools/economy"): "Economy Editor gespeichert",
     ("POST", "/api/tools/airdrop"): "Airdrop Configurator gespeichert",
@@ -43923,6 +44363,8 @@ def _audit_label(method: str, path: str) -> str:
     exact = _AUDIT_LABELS.get((method, path))
     if exact:
         return exact
+    if path.startswith("/api/shop/items/") and path.endswith("/angebot"):
+        return "Shop-Angebot beendet" if method == "DELETE" else "Shop-Angebot gestartet"
     if path.startswith("/api/shop/items/"):
         return "Shop-Item gelöscht" if method == "DELETE" else "Shop-Item geändert"
     if path.startswith("/api/roleshop/items"):
@@ -44328,12 +44770,13 @@ def _backup_zielpfad_pruefen(rel: str) -> bool:
     return all(teil not in ("", ".", "..") for teil in rel.replace("\\", "/").split("/"))
 
 
-def _backup_aufraeumen(liste: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]],
+def _backup_aufraeumen(liste: List[Dict[str, Any]], schuetzen: str = "") -> Tuple[List[Dict[str, Any]],
                                                              List[Dict[str, Any]]]:
     """Behaelt die neuesten ``_BACKUP_MAX``. Rueckgabe (bleiben, weg).
 
     Selbst benannte Sicherungen bleiben immer stehen - wer eine Sicherung
     bewusst benannt hat, soll sie nicht durch Weiterarbeiten verlieren.
+    ``schuetzen``: Id der Sicherung, die gerade zurueckgespielt wird.
     """
     if len(liste) <= _BACKUP_MAX:
         return liste, []
@@ -44342,7 +44785,7 @@ def _backup_aufraeumen(liste: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]
     # Aelteste zuerst wegwerfen, aber nur unbenannte.
     ueberzaehlig = len(liste) - _BACKUP_MAX
     for eintrag in sorted(liste, key=lambda e: str(e.get("erstellt") or "")):
-        if ueberzaehlig > 0 and not eintrag.get("umbenannt"):
+        if ueberzaehlig > 0 and not eintrag.get("umbenannt") and not (schuetzen and eintrag.get("id") == schuetzen):
             weg.append(eintrag)
             ueberzaehlig -= 1
         else:
@@ -44365,9 +44808,14 @@ def _backup_job_setzen(conn: ServerConnection, **werte: Any) -> None:
     job.update(werte)
 
 
-async def _backup_erstellen_worker(conn: ServerConnection) -> None:
+class _BackupLeer(RuntimeError):
+    """Im Mission-Ordner liegt nichts, was man sichern koennte."""
+
+
+async def _backup_anlegen(conn: ServerConnection, vor_restore: str = "") -> Dict[str, Any]:
     """Laedt alle Dateien des Mission-Ordners herunter, packt sie und legt das
-    ZIP im Backup-Ordner ab."""
+    ZIP im Backup-Ordner ab. Rueckgabe: der neue Eintrag; RuntimeError bei jedem Fehler.
+    ``vor_restore``: Id der Sicherung, vor deren Zurueckspielen das hier geschieht."""
     loop = asyncio.get_running_loop()
     mission = _mission_dir_of(conn)
     ordner = _backup_ordner(conn)
@@ -44386,8 +44834,8 @@ async def _backup_erstellen_worker(conn: ServerConnection) -> None:
                                f"{_BACKUP_MAX_BYTES // (1024 * 1024)} MB – das ist "
                                f"zu viel für eine Sicherung über FTP.")
         if status != "ok":
-            raise RuntimeError("Im Mission-Ordner wurde keine einzige Datei "
-                               "gefunden – stimmt der Pfad?")
+            raise _BackupLeer("Im Mission-Ordner wurde keine einzige Datei "
+                              "gefunden – stimmt der Pfad?")
 
         _backup_job_setzen(conn, phase="herunterladen", gesamt=len(dateien))
         fd, tmp_pfad = tempfile.mkstemp(prefix="dzbackup-", suffix=".zip")
@@ -44433,25 +44881,31 @@ async def _backup_erstellen_worker(conn: ServerConnection) -> None:
             "mission": mission,
             "umbenannt": False,
         }
+        if vor_restore:
+            eintrag["automatisch"] = True
         liste = [eintrag] + _backup_liste(conn)
-        liste, weg = _backup_aufraeumen(liste)
+        liste, weg = _backup_aufraeumen(liste, vor_restore)
         for alt in weg:
             await loop.run_in_executor(None, conn.ftp.delete_file,
                                        f"{ordner}/{alt.get('datei')}")
         _backup_liste_speichern(conn, liste)
-        _backup_job_setzen(conn, fertig=True, phase="fertig",
-                          ergebnis=f"{len(dateien)} Dateien gesichert.")
-        _audit_add("dashboard", "-", "Backup erstellt",
-                  f"{len(dateien)} Dateien · {conn.name}")
-    except Exception as e:  # noqa: BLE001
-        log.error(f"[BACKUP] erstellen ({conn.service_id}): {e}")
-        _backup_job_setzen(conn, fertig=True, phase="fehler", fehler=str(e))
+        return eintrag
     finally:
         if tmp_pfad and os.path.exists(tmp_pfad):
             try:
                 os.remove(tmp_pfad)
             except OSError:
                 pass
+
+
+async def _backup_erstellen_worker(conn: ServerConnection) -> None:
+    try:
+        eintrag = await _backup_anlegen(conn)
+        _backup_job_setzen(conn, fertig=True, phase="fertig", ergebnis=f"{eintrag['dateien']} Dateien gesichert.")
+        _audit_add("dashboard", "-", "Backup erstellt", f"{eintrag['dateien']} Dateien · {conn.name}")
+    except Exception as e:  # noqa: BLE001
+        log.error(f"[BACKUP] erstellen ({conn.service_id}): {e}")
+        _backup_job_setzen(conn, fertig=True, phase="fehler", fehler=str(e))
 
 
 async def _backup_server_stoppen(conn: ServerConnection) -> Tuple[bool, str]:
@@ -44480,7 +44934,7 @@ async def _backup_server_stoppen(conn: ServerConnection) -> Tuple[bool, str]:
 
 
 async def _backup_wiederherstellen_worker(conn: ServerConnection,
-                                          eintrag: Dict[str, Any]) -> None:
+                                          eintrag: Dict[str, Any], sichern: bool = False) -> None:
     loop = asyncio.get_running_loop()
     mission = _mission_dir_of(conn)
     ordner = _backup_ordner(conn)
@@ -44507,8 +44961,21 @@ async def _backup_wiederherstellen_worker(conn: ServerConnection,
             raise RuntimeError("Die Sicherung enthält keine Dateien – "
                                "nichts geändert.")
 
+        # 1b. Den jetzigen Stand sichern, solange noch nichts angefasst ist. Klappt das nicht, wird auch nicht
+        #     zurueckgespielt - sonst waere der alte Stand verloren. Ein leerer Ordner ist die Ausnahme: da gibt es nichts zu
+        #     sichern, und gerade dann braucht man das Zurueckspielen.
+        gesichert = ""
+        if sichern:
+            try:
+                await _backup_anlegen(conn, vor_restore=str(eintrag.get("id") or "-"))
+                gesichert = " Der vorherige Stand liegt als eigene Sicherung in der Liste."
+            except _BackupLeer:
+                pass
+            except Exception as e:  # noqa: BLE001
+                raise RuntimeError(f"Der jetzige Stand konnte vorher nicht gesichert werden – nichts geändert. ({e})") from None
+
         # 2. Server stoppen - erst danach wird geschrieben.
-        _backup_job_setzen(conn, phase="stoppen", gesamt=len(namen))
+        _backup_job_setzen(conn, phase="stoppen", schritt=0, gesamt=len(namen), datei="")
         gestoppt, meldung = await _backup_server_stoppen(conn)
         if not gestoppt:
             raise RuntimeError(meldung)
@@ -44548,7 +45015,8 @@ async def _backup_wiederherstellen_worker(conn: ServerConnection,
                                        if start_ok
                                        else f"ACHTUNG: Der Start ist "
                                             f"fehlgeschlagen ({start_meldung}) – "
-                                            f"bitte von Hand starten.")))
+                                            f"bitte von Hand starten.")
+                                    + gesichert))
         _audit_add("dashboard", "-", "Backup wiederhergestellt",
                   f"„{eintrag.get('name')}“ · {len(namen)} Dateien · {conn.name}")
     except Exception as e:  # noqa: BLE001
@@ -44691,7 +45159,7 @@ async def api_backup_restore(request: web.Request) -> web.Response:
     _BACKUP_JOBS[str(conn.service_id)] = {
         "art": "wiederherstellen", "phase": "start", "schritt": 0, "gesamt": 0,
         "datei": "", "fertig": False, "fehler": "", "ergebnis": ""}
-    asyncio.create_task(_backup_wiederherstellen_worker(conn, eintrag))
+    asyncio.create_task(_backup_wiederherstellen_worker(conn, eintrag, data.get("sichern", True) is not False))
     return ok({"gestartet": True})
 
 
@@ -45704,6 +46172,38 @@ async def _refresh_server_name(conn: ServerConnection) -> None:
         connections.save()
 
 
+_ZUSTAND_FTP_FEHLER = 3
+_ZUSTAND_LOG_STILL = 6 * 3600
+
+
+def _server_zustand(conn: ServerConnection) -> Dict[str, Any]:
+    """Ampel fuer die Serverliste: {ampel: gruen|gelb|rot|grau, gruende: [{code, text}]}. Nur, was der Bot ohnehin schon weiss –
+    es wird nichts abgefragt."""
+    if not conn.guild_ids:
+        return {"ampel": "grau", "gruende": [{"code": "nicht_frei", "text": ""}]}
+    rot: List[Dict[str, str]] = []
+    gelb: List[Dict[str, str]] = []
+    if conn.token_gesperrt:
+        rot.append({"code": "token_gesperrt", "text": ""})
+    elif not conn.token:
+        rot.append({"code": "kein_token", "text": ""})
+    elif conn.api is None:
+        rot.append({"code": "keine_api", "text": ""})
+    elif getattr(conn.api, "consecutive_failures", 0) >= _ZUSTAND_FTP_FEHLER:
+        rot.append({"code": "api_fehler", "text": str(conn.api.consecutive_failures)})
+    if conn.ftp is None:
+        rot.append({"code": "kein_ftp", "text": ""})
+    elif getattr(conn.ftp, "consecutive_failures", 0) >= _ZUSTAND_FTP_FEHLER:
+        rot.append({"code": "ftp_fehler", "text": str(conn.ftp.consecutive_failures)})
+    elif conn.poll_zustand:
+        gelb.append({"code": "log", "text": str(conn.poll_zustand), "text_en": _poll_grund_en(str(conn.poll_zustand))})
+    if not any((cfg.feed_settings(int(g), k, conn.service_id) or {}) for g in conn.guild_ids for k in FEED_TYPES):
+        gelb.append({"code": "keine_feeds", "text": ""})
+    if conn.ftp is not None and not conn.poll_zustand and conn.parser is not None and conn.parser.zeilen_gelesen == 0:
+        gelb.append({"code": "keine_zeilen", "text": ""})
+    return {"ampel": "rot" if rot else "gelb" if gelb else "gruen", "gruende": rot + gelb}
+
+
 async def api_admin_servers(request: web.Request) -> web.Response:
     """Alle verbundenen Nitrado-Server mit ihrer Guild-Zuordnung."""
     denied = await _require_admin(request)
@@ -45720,6 +46220,7 @@ async def api_admin_servers(request: web.Request) -> web.Response:
             guilds_view.append({"id": str(gid), "name": (g.name if g else None),
                                 "available": g is not None})
         view["guilds"] = guilds_view
+        view["zustand"] = _server_zustand(conn)
         # Kompatibilitaet: erste zugeordnete Guild wie bisher als Einzelwert.
         view["guild_name"] = (guilds_view[0]["name"] if guilds_view else None)
         view["guild_available"] = bool(guilds_view and guilds_view[0]["available"])
@@ -48001,6 +48502,16 @@ def _feed_vorschau(conn: ServerConnection, key: str, feed: Dict[str, Any], unter
                 e.add_field(name=_tx(sprache, "Preis", "Price"), value=werte["preis"] or "", inline=True)
                 e.add_field(name=_tx(sprache, "Ort", "Location"), value="4600.0 / 8300.0", inline=True)
             return _mit_symbolen(e)
+        if key == "shop_offer":
+            return _mit_symbolen(_angebot_embed(conn, {"name": _tx(sprache, "Starterpaket", "Starter pack"), "price": 1000,
+                                                       "bundle_items": []}, {"prozent": 30, "bis": time.time() + 86400}))
+        if key == "weekly_recap":
+            jetzt = time.time()
+            return _mit_symbolen(_wochenrueckblick_embed(conn, {
+                "schuetzen": [{"name": "Falke_21", "n": 14}, {"name": "Nordwind", "n": 9}, {"name": "Rabe77", "n": 6}],
+                "weit": {"name": "Falke_21", "weapon": "Mosin 91/30", "d": 612.0}, "kills": 87, "spieler": 64, "neu": 11,
+                "aktiv": [{"name": "Nordwind", "s": 93600}, {"name": "Falke_21", "s": 81000}, {"name": "Rabe77", "s": 64800}]},
+                jetzt - 7 * 86400, jetzt))
         if key == "restart":
             return _mit_symbolen(DayZBot._restart_countdown_bauen(bot, conn, time.time() + 900, 15))
         ev = _feed_vorschau_ereignis(key, _aktuelle_karte(conn))
@@ -50787,7 +51298,7 @@ def _rad_gratis_fuer(conn: Any, gid: int, uid: int, it: Dict[str, Any], menge: i
     if not stand:
         return 0
     liste = stueck * int(menge)
-    if _bester_rabatt(gid, rollen_ids or set(), liste, _item_rabatte(it))[0] >= liste:
+    if _bester_rabatt(gid, rollen_ids or set(), liste, _item_regeln(it))[0] >= liste:
         return 0
     return max(0, min(int(menge), int(stand["menge"])))
 
@@ -50804,7 +51315,9 @@ def _rad_gewinn_view(r: Dict[str, Any], en: bool) -> Dict[str, Any]:
         inhalt = (f"{menge}× " if menge > 1 else "") + " + ".join(klassen)
     else:
         inhalt = ("Permanent spawn: " if en else "Dauer-Spawn: ") + _rad_event_klasse(str(daten.get("event_xml") or ""))
-    return {"id": int(r["id"]), "typ": str(r["typ"]), "name": str(r["name"]), "inhalt": inhalt, "ts": float(r["ts"])}
+    return {"id": int(r["id"]), "typ": str(r["typ"]), "name": str(r["name"]), "inhalt": inhalt, "ts": float(r["ts"]),
+            **({"geschenk": {"von": str(daten.get("von_name") or "?"), "nachricht": str(daten.get("nachricht") or "")}}
+               if daten.get("geschenk_von") else {})}
 
 
 def _rad_spieler_extras(conn: Any, gid: int, uid: int, en: bool) -> Dict[str, Any]:
@@ -51016,7 +51529,8 @@ async def _rad_gewinn_einloesen(conn: Any, gid: int, uid: int, user_name: str, g
             conn.shop.schedule_auto_restart()
         try:
             near_feed = (f"\n*({_ft(conn, 'Nahe', 'Near')} {near})*") if near else ""
-            feed = discord.Embed(title=_ft(conn, "🎡 GEWINN EINGELÖST", "🎡 PRIZE CLAIMED"), color=0xF1C40F,
+            feed = discord.Embed(title=(_ft(conn, "🎁 GESCHENK EINGELÖST", "🎁 GIFT CLAIMED") if daten.get("geschenk_von")
+                                        else _ft(conn, "🎡 GEWINN EINGELÖST", "🎡 PRIZE CLAIMED")), color=0xF1C40F,
                                  description=_ft(conn, f"<@{uid}> hat **{name}** eingelöst", f"<@{uid}> claimed **{name}**"))
             feed.add_field(name=_ft(conn, "Ort", "Location"), value=f"[{px:.1f} / {pz:.1f}]({loc_url}){near_feed}", inline=True)
             await _post_feed(gid, "shop_log", feed, service_id=conn.service_id)
@@ -51042,7 +51556,8 @@ async def _rad_klassen_liefern(conn: Any, gid: int, uid: int, user_name: str, ge
     if not ok_:
         return "Die Lieferung per FTP ist fehlgeschlagen.", "The delivery via FTP failed."
     try:
-        kauf_id = db.create_purchase(conn.service_id, gid, uid, user_name, f"🎡 {name}"[:100], "+".join(klassen), menge, 0, x, y_val, z, area_names)
+        kauf_id = db.create_purchase(conn.service_id, gid, uid, user_name,
+                                     f"{'🎁' if daten.get('geschenk_von') else '🎡'} {name}"[:100], "+".join(klassen), menge, 0, x, y_val, z, area_names)
     except Exception as exc:  # noqa: BLE001
         # Die Area-Eintraege stehen schon in der Datei. Ohne Bestellung wuerde sie niemand mehr entfernen und der Gewinn waere
         # nach dem Freigeben ein zweites Mal einloesbar - deshalb die Eintraege zuruecknehmen, bevor der Gewinn wieder offen ist.
@@ -57396,6 +57911,23 @@ def _item_rabatte(it: dict) -> List[Dict[str, Any]]:
     return out
 
 
+def _item_angebot(it: dict, jetzt: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    """Das laufende Angebot dieses Items {prozent, bis} – oder None (keins, abgelaufen oder unbrauchbar)."""
+    a = it.get("angebot")
+    try:
+        prozent, bis = int(a["prozent"]), float(a["bis"])
+    except (TypeError, ValueError, KeyError):
+        return None
+    return {"prozent": prozent, "bis": bis} if 1 <= prozent <= 95 and bis > (time.time() if jetzt is None else jetzt) else None
+
+
+def _item_regeln(it: dict) -> List[Dict[str, Any]]:
+    """Alle Rabatte am Item fuer die Preisrechnung: die je Rolle und das laufende Angebot, das fuer jeden gilt. Es zaehlt wie
+    bisher nur der groesste – Angebot und Rollen-Rabatt addieren sich nicht."""
+    a = _item_angebot(it)
+    return _item_rabatte(it) + ([{"role_id": 0, "typ": "percent", "betrag": a["prozent"], "angebot": True}] if a else [])
+
+
 def _item_sichtbar(it: dict) -> bool:
     """Steht das Item in den Listen der Spieler? Ein verstecktes oder abgeschaltetes Item erscheint dort nicht; versteckte Items
     bleiben mit ihrem genauen Namen kaufbar (abgeschaltete nicht)."""
@@ -57454,6 +57986,7 @@ def _item_view(it: dict) -> dict:
         "require_all_roles": bool(it.get("require_all_roles", False)),
         "purchase_limit": lim,
         "discounts": [dict(r, role_id=str(r["role_id"])) for r in _item_rabatte(it)],
+        "angebot": _item_angebot(it),
     }
 
 
@@ -57781,6 +58314,87 @@ async def update_item(request: web.Request) -> web.Response:
 
     saved = _shop_persist(katalog)
     return ok({"item": _item_view(it), "saved": saved})
+
+
+_ANGEBOT_MAX_STUNDEN = 24 * 30
+
+
+def _angebot_embed(conn: ServerConnection, it: Dict[str, Any], angebot: Dict[str, Any]) -> discord.Embed:
+    preis = int(it.get("price", 0))
+    neu = preis - _abzug("percent", angebot["prozent"], preis)
+    e = discord.Embed(title=_ft(conn, f"🏷️ ANGEBOT: −{angebot['prozent']} %", f"🏷️ OFFER: −{angebot['prozent']} %"), color=0xE91E63,
+                      description=f"**{it.get('name')}**\n~~{_fmt_money(preis, conn)}~~ → **{_fmt_money(neu, conn)}**")
+    inhalt = "\n".join(f"{g['qty']}× {g['classname']}" for g in _inhalt_gruppiert(_item_classnames(it))[:12])
+    if inhalt:
+        e.add_field(name=_ft(conn, "Inhalt", "Contents"), value=inhalt[:1000], inline=False)
+    e.add_field(name=_ft(conn, "Endet", "Ends"), value=f"<t:{int(angebot['bis'])}:R>", inline=True)
+    e.add_field(name=_ft(conn, "Kaufen", "Buy"), value="`/buy`", inline=True)
+    return e
+
+
+async def api_shop_angebot(request: web.Request) -> web.Response:
+    """Zeitlich begrenztes Angebot fuer ein Item starten (POST {prozent, stunden}) oder beenden (DELETE)."""
+    conn, fehler = _session_conn(request, "shop.catalog_admin")
+    if fehler is not None:
+        return fehler
+    fehler = await _modul_pruefen("shop.catalog_admin", request, conn)
+    if fehler is not None:
+        return fehler
+    fehler = await _dash_gate(request, conn, "shop", "edit")
+    if fehler is not None:
+        return fehler
+    fehler = _dash_rate_limited(request, "shop.angebot", 2)
+    if fehler is not None:
+        return fehler
+    it = conn.catalog.find(request.match_info["name"])
+    if not it:
+        return err("Item nicht gefunden.", 404)
+    if request.method == "DELETE":
+        it.pop("angebot", None)
+        return ok({"item": _item_view(it), "saved": _shop_persist(conn.catalog)})
+    data = await body(request)
+    prozent, stunden = data.get("prozent"), data.get("stunden")
+    if isinstance(prozent, bool) or not isinstance(prozent, int) or not 1 <= prozent <= 95:
+        return err("Der Rabatt muss zwischen 1 und 95 % liegen.")
+    if isinstance(stunden, bool) or not isinstance(stunden, int) or not 1 <= stunden <= _ANGEBOT_MAX_STUNDEN:
+        return err("Die Dauer muss zwischen 1 Stunde und 30 Tagen liegen.")
+    if not _item_sichtbar(it) or int(it.get("price", 0)) <= 0:
+        return err("Ein Angebot geht nur für sichtbare, aktive Items mit einem Preis.")
+    it["angebot"] = {"prozent": prozent, "bis": time.time() + stunden * 3600}
+    saved = _shop_persist(conn.catalog)
+    gepostet = False
+    if data.get("melden", True) is True:
+        gepostet, _grund = await _post_feed(conn.guild_ids, "shop_offer", _angebot_embed(conn, it, it["angebot"]), service_id=conn.service_id)
+    return ok({"item": _item_view(it), "saved": saved, "gepostet": bool(gepostet)})
+
+
+async def api_shop_statistik(request: web.Request) -> web.Response:
+    """Verkaeufe der letzten 7, 30 oder 90 Tage: Summen, Tagesverlauf, Bestseller und Ladenhueter."""
+    conn, fehler = _session_conn(request, "shop.catalog_admin")
+    if fehler is not None:
+        return fehler
+    fehler = await _dash_gate(request, conn, "shop", "view")
+    if fehler is not None:
+        return fehler
+    tage = {"7": 7, "30": 30, "90": 90}.get(str(request.query.get("tage")), 30)
+    jetzt = time.time()
+    start = jetzt - jetzt % 86400 - (tage - 1) * 86400                 # volle Kalendertage (UTC)
+    s = await _dash_run(db.shop_statistik, conn.service_id, start, jetzt)
+    vorher = await _dash_run(db.shop_statistik, conn.service_id, start - tage * 86400, start - 0.001)
+    verkauft = {str(a["item_name"]).lower() for a in s["artikel"]}
+    ohne = [str(it.get("name")) for it in conn.catalog.items if _item_sichtbar(it) and str(it.get("name") or "").lower() not in verkauft]
+
+    def geld(n: int) -> str:
+        return _spieler_geld(conn, n)
+    verlauf = []
+    for i in range(tage):
+        tag = time.strftime("%Y-%m-%d", time.gmtime(start + i * 86400))
+        verlauf.append({"tag": tag, "geld": s["tage"].get(tag, 0), "text": geld(s["tage"].get(tag, 0))})
+    return ok({"tage": tage, "geschenke": not conn.get("geschenke_aus", False), "kaeufe": s["kaeufe"], "stueck": s["stueck"], "kaeufer": s["kaeufer"], "umsatz": s["geld"],
+               "umsatz_text": geld(s["geld"]), "umsatz_vorher": vorher["geld"], "umsatz_vorher_text": geld(vorher["geld"]), "verlauf": verlauf,
+               "artikel": [{"name": a["item_name"], "stueck": int(a["stueck"] or 0), "umsatz_text": geld(int(a["geld"] or 0)),
+                            "kaeufer": int(a["kaeufer"]), "zuletzt": a["zuletzt"]} for a in s["artikel"][:50]],
+               "ohne_verkauf": ohne[:200], "ohne_verkauf_anzahl": len(ohne)})
 
 
 async def delete_item(request: web.Request) -> web.Response:
@@ -59934,7 +60548,7 @@ async def post_me_quote(request: web.Request) -> web.Response:
     if liste is None:
         return err("Dieses Item gibt es nicht." if not en else "This item does not exist.", 404)
     gutschein = str(data.get("gutschein") or "").strip() or None
-    item_regeln = _item_rabatte(it) if art == "shop" else None
+    item_regeln = _item_regeln(it) if art == "shop" else None
     gratis = _rad_gratis_fuer(conn, gid, ctx["uid"], it, menge, ctx["rollen"]) if art == "shop" else 0
     preis = _preis_berechnen(gid, ctx["rollen"], liste, gutschein, en, ctx["uid"], item_regeln=item_regeln,
                              gratis_menge=gratis, gratis_wert=(int(it.get("price", 0)) * gratis if gratis else 0))
@@ -60018,6 +60632,7 @@ async def api_me_overview(request: web.Request) -> web.Response:
         "wallet": wallet, "bank": bank, "wallet_text": _spieler_geld(conn, wallet),
         "bank_text": _spieler_geld(conn, bank), "gesamt_text": _spieler_geld(conn, wallet + bank),
         "bestellungen": [_bestellung_dict(r, conn) for r in bestellungen],
+        "gewinne": _rad_spieler_extras(conn, gid, uid, ctx["en"])["gewinne"],
         "orte": {"gespeichert": len(db.orte_liste(gid, conn.service_id, uid, "gespeichert")),
                  "max": _ORTE_SPEICHER_MAX},
     })
@@ -60077,7 +60692,7 @@ async def api_me_shop(request: web.Request) -> web.Response:
         gruppen = _inhalt_gruppiert(_item_classnames(it))
         # Rabatt am Item: nur die Regeln, die dem Spieler mit seinen Rollen zustehen, und der Preis, den er dafuer zahlt.
         preis = int(it.get("price", 0))
-        abzug, regel = _bester_rabatt(ctx["gid"], ctx["rollen"], preis, _item_rabatte(it))
+        abzug, regel = _bester_rabatt(ctx["gid"], ctx["rollen"], preis, _item_regeln(it))
         eintrag = {"name": str(it.get("name") or "?"), "price": preis,
                    "price_text": _spieler_geld(conn, preis),
                    "category": str(it.get("category", "Misc")),
@@ -60085,19 +60700,23 @@ async def api_me_shop(request: web.Request) -> web.Response:
                    "bundle": len(gruppen) > 1,
                    "inhalt": [{"classname": g["classname"], "qty": g["qty"]} for g in gruppen],
                    "kaufbar": kaufbar, "alle_rollen": alle, "rollen": rollen_namen,
+                   "endpreis": max(0, preis - abzug),
                    "rabatt_preis_text": _spieler_geld(conn, max(0, preis - abzug)) if abzug > 0 else None}
         stand = _limit_stand(conn.service_id, ctx["uid"], it, ctx["rollen"])
         if stand is not None:
             erlaubt, gekauft, _alt, lim = stand
             eintrag["limit"] = {"max": erlaubt, "rest": max(0, erlaubt - gekauft), "shared": lim["shared"],
                                 "zeitraum": _limit_dauer(lim["per_seconds"], ctx["en"])}
+        angebot = _item_angebot(it)
+        if angebot and regel and regel.get("angebot"):
+            eintrag["angebot"] = angebot
         gratis = gratis_stand.get(eintrag["name"].lower())
         if gratis:
             eintrag["gratis"] = {"menge": gratis["menge"], "ablauf": gratis["ablauf"] or None}
         items.append(eintrag)
     wallet, _bank = db.get_balance(ctx["gid"], ctx["uid"])
     return ok({"items": items, "wallet": wallet, "wallet_text": _spieler_geld(conn, wallet),
-               "rabatte": _spieler_rabatte(ctx),
+               "rabatte": _spieler_rabatte(ctx), "geschenke": not conn.get("geschenke_aus", False),
                "waehrung": {"symbol": _cur_symbol(conn),
                             "voran": bool(conn.get("prepend_currency_symbol", False))}})
 
@@ -60173,16 +60792,39 @@ async def post_me_shop_cart(request: web.Request) -> web.Response:
     speichern_als = str(data.get("speichern_als") or "").strip()
     if speichern_als and not _ORTE_NAME_RE.match(speichern_als):
         return err("Ungültiger Ortsname." if not en else "Invalid location name.", 400)
+    geschenk, member = None, None
+    if data.get("geschenk_an") is not None:
+        if conn.get("geschenke_aus", False):
+            return err("Geschenke sind auf diesem Server ausgeschaltet." if not en else "Gifts are turned off on this server.", 409)
+        an = str(data.get("geschenk_an") or "").strip()
+        member = await _spieler_member(gid, int(an)) if an.isdigit() and len(an) <= 20 else None
+        if member is None:
+            return err("Diese Person ist kein Mitglied dieses Discord-Servers." if not en else "This person is not a member of this Discord server.", 404)
+        nachricht = re.sub(r"\s+", " ", str(data.get("nachricht") or "")).strip()
+        if len(nachricht) > _GESCHENK_MAX_TEXT:
+            return err(f"Die Nachricht darf höchstens {_GESCHENK_MAX_TEXT} Zeichen lang sein." if not en
+                       else f"The message may be at most {_GESCHENK_MAX_TEXT} characters long.", 400)
+        geschenk = _Geschenk(member.id, str(member.display_name), nachricht)
+        ort, x, z, speichern_als = None, 0.0, 0.0, ""           # den Ort waehlt der Beschenkte beim Einloesen
     wagen = _wagen_pruefen(conn, gid, uid, positionen, ctx["rollen"], ort, x, z, None, en,
                            str(data.get("gutschein") or "").strip() or None)
     if isinstance(wagen, _KaufFehler):
         return _kauf_fehler_antwort(wagen, gid, en)
-    res = await _wagen_ausfuehren(conn, gid, uid, str(ctx["name"]), wagen)
+    if geschenk is not None:
+        problem = _geschenk_pruefen(conn, gid, uid, member, wagen.plaene, en)
+        if problem is not None:
+            return err(problem, 400, code="geschenk")
+    res = await _wagen_ausfuehren(conn, gid, uid, str(ctx["name"]), wagen, geschenk)
     if not res.ok:
         if res.code == "guthaben":
             return _kauf_fehler_antwort(_kauf_guthaben_fehler(conn, wagen.preis.total, res.wallet), gid, en)
         status = 503 if res.code in ("kein_ftp", "shop_start") else (409 if res.code in ("gutschein", "gratis", "limit") else 500)
         return err(_klartext(res.text(en)), status, code=res.code)
+    if geschenk is not None:
+        return ok({"positionen": [{"item": q.item["name"], "amount": q.amount, "total_text": _spieler_geld(conn, q.total)}
+                                  for q in wagen.plaene], "geschenk_an": geschenk.name,
+                   "total_text": _spieler_geld(conn, wagen.preis.total), "wallet_text": _spieler_geld(conn, res.wallet),
+                   "preis_zeile": _klartext(_preis_zeile(wagen.preis, conn, en) or "")})
     p = wagen.plaene[0]
     gespeichert = None
     if speichern_als:
@@ -60195,6 +60837,332 @@ async def post_me_shop_cart(request: web.Request) -> web.Response:
                "x": round(p.x, 1), "z": round(p.z, 1), "ort_label": _klartext(p.ort_label or ""),
                "link": loc_url, "near": near, "auto_restart": res.auto_restart,
                "preis_zeile": _klartext(_preis_zeile(wagen.preis, conn, en) or ""), "ort_gespeichert": gespeichert})
+
+
+async def api_me_mitglieder(request: web.Request) -> web.Response:
+    """Mitglieder-Suche fuer „Verschenken“: nur diese Guild, ab 2 Zeichen, hoechstens 10 Treffer, ohne Bots und sich selbst."""
+    ctx, denied = await _spieler_ctx(request)
+    if denied is not None:
+        return denied
+    denied = _dash_rate_limited(request, "me.mitglieder", 1)
+    if denied is not None:
+        return denied
+    q = str(request.query.get("q") or "").strip().lower().lstrip("@")
+    guild = bot.get_guild(ctx["gid"])
+    if len(q) < 2 or guild is None:
+        return ok({"mitglieder": []})
+    treffer = []
+    for m in guild.members:
+        if m.bot or m.id == ctx["uid"]:
+            continue
+        namen = [str(n).lower() for n in (m.display_name, m.name, getattr(m, "global_name", None)) if n]
+        if any(q in n for n in namen):
+            treffer.append((not any(n.startswith(q) for n in namen), str(m.display_name).lower(), m))
+    treffer.sort(key=lambda t: t[:2])
+    return ok({"mitglieder": [{"id": str(m.id), "name": str(m.display_name), "benutzer": str(m.name),
+                               "bild": str(m.display_avatar.replace(size=64)) if getattr(m, "display_avatar", None) else None}
+                              for _a, _b, m in treffer[:10]]})
+
+
+async def api_shop_geschenke(request: web.Request) -> web.Response:
+    """Geschenke zwischen Spielern fuer diesen Server erlauben oder ausschalten."""
+    conn, fehler = _session_conn(request)
+    if fehler is not None:
+        return fehler
+    fehler = await _dash_gate(request, conn, "shop", "edit")
+    if fehler is not None:
+        return fehler
+    an = (await body(request)).get("erlaubt")
+    if not isinstance(an, bool):
+        return err("Ungültige Angabe.")
+    _conn_store(conn, "geschenke_aus", not an)
+    return ok({"geschenke": an})
+
+
+async def api_me_einstellungen(request: web.Request) -> web.Response:
+    """Eigene Einstellungen des Spielers: Discord-Nachrichten zu Lieferungen und Geschenken."""
+    ctx, denied = await _spieler_ctx(request)
+    if denied is not None:
+        return denied
+    if request.method == "POST":
+        an = (await body(request)).get("liefer_dm")
+        if not isinstance(an, bool):
+            return err("Ungültige Angabe.")
+        db.liefer_dm_setzen(ctx["uid"], an)
+    return ok({"liefer_dm": db.liefer_dm(ctx["uid"])})
+
+
+# ══════════════════════════════════════════════════════════════
+#  Aufgaben fuer einen Tag, eine Woche (ab Montag) oder einen Monat, mit Belohnung ins Wallet. Wechsel um 00:00 UTC.
+#
+#  Moeglich ist nur, was das Server-Log hergibt: Spielzeit, Kills an Spielern, Bauen, Flagge, Emotes, Einloggen. Kills an
+#  Infizierten schreibt DayZ nicht ins Log. Die Belohnung bucht der Bot selbst (auto) oder der Spieler holt sie ab.
+# ══════════════════════════════════════════════════════════════
+_AUFGABEN_ZEITRAUM = {"tag": 1, "woche": 7, "monat": 31}    # Zeitraum -> um wie viel groesser das Ziel sein darf
+_AUFGABEN_ANZAHL = {"tag": ("pro_tag", 3), "woche": ("pro_woche", 2), "monat": ("pro_monat", 1)}   # -> (Einstellung, Vorgabe)
+_AUFGABEN_TYPEN: Dict[str, Tuple[int, int]] = {          # Typ -> (kleinstes, groesstes Ziel an einem Tag)
+    "spielzeit": (5, 1440), "login": (1, 20), "kills": (1, 200), "opfer": (1, 100), "bauen": (1, 1000), "flagge": (1, 20), "emote": (1, 100)}
+# Kombi-Aufgaben: welche Zusatzbedingungen eine Art haben darf. Alle muessen beim selben Ereignis stimmen.
+_AUFGABEN_BEDINGUNGEN: Dict[str, Tuple[str, ...]] = {
+    "kills": ("ort", "waffe", "meter"), "opfer": ("ort", "waffe", "meter"), "bauen": ("ort",), "flagge": ("ort",), "emote": ("ort",)}
+_AUFGABEN_WAFFEN = ("M4-A1", "KA-M", "KA-74", "KAS-74U", "SVD", "VSD", "DMR", "FAL", "AUG", "LE-MAS", "M16-A2", "Mosin 91/30", "Tundra",
+                    "Blaze", "SK 59/66", "CR-527", "CR-550 Savanna", "Pioneer", "Vaiga", "BK-133", "BK-43", "Bizon", "SG5-K", "USG-45")
+_AUFGABEN_AKTIONEN = {"bauen": ("build", "place"), "flagge": ("flag_raise",), "emote": ("emote",), "login": ("connect",)}
+_AUFGABEN_GEZAEHLT = {a for liste in _AUFGABEN_AKTIONEN.values() for a in liste}
+_AUFGABEN_MAX_BELOHNUNG = 1_000_000_000
+_AUFGABEN_MAX = 60
+_AUFGABEN_STANDARD: Dict[str, Any] = {"enabled": False, "auto": True, "pro_tag": 3, "pro_woche": 2, "pro_monat": 1, "aufgaben": [
+    {"id": "a1", "zeitraum": "tag", "typ": "spielzeit", "ziel": 60, "belohnung": 500},
+    {"id": "a2", "zeitraum": "tag", "typ": "login", "ziel": 1, "belohnung": 100},
+    {"id": "a3", "zeitraum": "tag", "typ": "bauen", "ziel": 10, "belohnung": 300},
+    {"id": "a4", "zeitraum": "tag", "typ": "kills", "ziel": 2, "belohnung": 750},
+    {"id": "a5", "zeitraum": "tag", "typ": "emote", "ziel": 3, "belohnung": 100},
+    {"id": "w1", "zeitraum": "woche", "typ": "spielzeit", "ziel": 600, "belohnung": 3000},
+    {"id": "w2", "zeitraum": "woche", "typ": "kills", "ziel": 10, "belohnung": 4000},
+    {"id": "w3", "zeitraum": "woche", "typ": "kills", "ziel": 3, "meter": 200, "belohnung": 5000},
+    {"id": "m1", "zeitraum": "monat", "typ": "spielzeit", "ziel": 2400, "belohnung": 12000},
+    {"id": "m2", "zeitraum": "monat", "typ": "bauen", "ziel": 300, "belohnung": 10000}]}
+
+
+def _aufgaben_orte(karte: str) -> List[Dict[str, str]]:
+    """Die Orte einer Karte, die auch im Feed als „nahe …“ vorkommen, ohne Huegel und Gewaesser."""
+    aus: Dict[str, str] = {}
+    for l in _locations(_canonical_map_name(karte) or karte):
+        if l["t"] not in _ORT_NEBENSACHE:
+            aus.setdefault(l["name"], "stadt" if l["t"] in ("capital", "city") else "dorf" if l["t"] == "village" else "ort")
+    return [{"name": n, "art": t} for n, t in sorted(aus.items(), key=lambda x: x[0].lower())]
+
+
+@functools.lru_cache(maxsize=1)
+def _aufgaben_orte_alle() -> "frozenset[str]":
+    return frozenset(o["name"] for karte in _MAP_LOCATIONS for o in _aufgaben_orte(karte))
+
+
+def _aufgaben_pruefen(roh: Any) -> Union[Dict[str, Any], str]:
+    """Einstellungen aus dem Dashboard pruefen und saeubern – oder die Fehlermeldung."""
+    def ganz(v: Any, lo: int, hi: int) -> bool:
+        return isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi
+    if not isinstance(roh, dict) or not isinstance(roh.get("enabled"), bool) or not isinstance(roh.get("aufgaben"), list):
+        return "Ungültige Angabe."
+    anzahl = {feld: roh.get(feld, vorgabe) for feld, vorgabe in _AUFGABEN_ANZAHL.values()}
+    if not all(ganz(n, 0, 10) for n in anzahl.values()):
+        return "Je Zeitraum sind 0 bis 10 Aufgaben möglich."
+    if len(roh["aufgaben"]) > _AUFGABEN_MAX:
+        return f"Höchstens {_AUFGABEN_MAX} Aufgaben."
+    if roh["enabled"] and not roh["aufgaben"]:
+        return "Lege mindestens eine Aufgabe an."
+    out: List[Dict[str, Any]] = []
+    for nr, a in enumerate(roh["aufgaben"], 1):
+        typ = a.get("typ") if isinstance(a, dict) else None
+        if not isinstance(typ, str) or typ not in _AUFGABEN_TYPEN:
+            return f"Aufgabe {nr}: unbekannte Art."
+        zeitraum = a.get("zeitraum", "tag")
+        if not isinstance(zeitraum, str) or zeitraum not in _AUFGABEN_ZEITRAUM:
+            return f"Aufgabe {nr}: unbekannter Zeitraum."
+        lo, hi = _AUFGABEN_TYPEN[typ][0], _AUFGABEN_TYPEN[typ][1] * _AUFGABEN_ZEITRAUM[zeitraum]
+        if not ganz(a.get("ziel"), lo, hi):
+            return f"Aufgabe {nr}: Das Ziel muss zwischen {lo} und {hi} liegen."
+        if not ganz(a.get("belohnung"), 1, _AUFGABEN_MAX_BELOHNUNG):
+            return f"Aufgabe {nr}: Die Belohnung muss mindestens 1 sein."
+        aid = str(a.get("id") or "")
+        if not re.fullmatch(r"[a-z0-9]{1,16}", aid) or any(x["id"] == aid for x in out):
+            aid = uuid.uuid4().hex[:8]
+        e = {"id": aid, "zeitraum": zeitraum, "typ": typ, "ziel": a["ziel"], "belohnung": a["belohnung"]}
+        for bed in _AUFGABEN_BEDINGUNGEN.get(typ, ()):
+            wert = a.get(bed)
+            if wert in (None, "", 0) and not isinstance(wert, bool):
+                continue                                        # leer = egal
+            if bed == "meter":
+                if not ganz(wert, 10, 2000):
+                    return f"Aufgabe {nr}: Die Entfernung muss zwischen 10 und 2000 m liegen."
+            elif not isinstance(wert, str) or not 2 <= len(wert.strip()) <= 60 or any(ord(c) < 32 for c in wert):
+                return f"Aufgabe {nr}: Ungültige Angabe."
+            elif bed == "ort" and wert not in _aufgaben_orte_alle():
+                return f"Aufgabe {nr}: Diesen Ort kennt der Bot nicht."
+            e[bed] = wert if bed == "meter" else wert.strip()
+        out.append(e)
+    auto = roh.get("auto", True)
+    if not isinstance(auto, bool):
+        return "Ungültige Angabe."
+    return {"enabled": roh["enabled"], "auto": auto, **anzahl, "aufgaben": out}
+
+
+def _aufgaben_einstellungen(conn: ServerConnection) -> Dict[str, Any]:
+    geprueft = _aufgaben_pruefen(conn.get("tagesaufgaben"))
+    return geprueft if isinstance(geprueft, dict) else copy.deepcopy(_AUFGABEN_STANDARD)
+
+
+def _aufgaben_zeitraum(art: str, jetzt: float) -> Tuple[str, float, float]:
+    """(Schluessel, Beginn, Ende) des laufenden Tages, der Woche ab Montag oder des Monats, alles in UTC."""
+    tag = datetime.fromtimestamp(jetzt, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    if art == "woche":
+        von = tag - timedelta(days=tag.weekday())
+        return "W" + von.strftime("%Y-%m-%d"), von.timestamp(), (von + timedelta(days=7)).timestamp()
+    if art == "monat":
+        von = tag.replace(day=1)
+        return von.strftime("%Y-%m"), von.timestamp(), (von + timedelta(days=32)).replace(day=1).timestamp()
+    return tag.strftime("%Y-%m-%d"), tag.timestamp(), (tag + timedelta(days=1)).timestamp()
+
+
+def _aufgaben_aktuell(conn: ServerConnection, jetzt: float) -> List[Dict[str, Any]]:
+    """Die gerade laufenden Aufgaben samt ``schluessel``/``von``/``bis``. Die Auswahl haengt nur an Server und Zeitraum: fuer alle
+    Spieler gleich und auch nach einem Neustart des Bots dieselbe."""
+    e, aus = _aufgaben_einstellungen(conn), []
+    if not e["enabled"]:
+        return []
+    # Nach einem Kartenwechsel gibt es manche Orte nicht mehr: solche Aufgaben pausieren, statt unloesbar dazustehen.
+    orte = {o["name"] for o in _aufgaben_orte(_aktuelle_karte(conn))}
+    for art, (feld, _vorgabe) in _AUFGABEN_ANZAHL.items():
+        key, von, bis = _aufgaben_zeitraum(art, jetzt)
+        gemischt = sorted((a for a in e["aufgaben"] if a["zeitraum"] == art and ("ort" not in a or a["ort"] in orte)),
+                          key=lambda a: hashlib.sha256(f"{conn.service_id}|{key}|{a['id']}".encode()).hexdigest())
+        aus += [{**a, "schluessel": key, "von": von, "bis": bis} for a in gemischt[:e[feld]]]
+    return aus
+
+
+def _aufgaben_mit_stand(conn: ServerConnection, gid: int, uid: int, namen: List[str], aufgaben: List[Dict[str, Any]],
+                        jetzt: float) -> List[Dict[str, Any]]:
+    """Fortschritt und Abgeholt-Zeichen zu jeder Aufgabe; je Zeitraum wird nur einmal nachgesehen."""
+    stand: Dict[str, Any] = {}
+    fertig: Dict[str, Set[str]] = {}
+    for a in aufgaben:
+        k = a["schluessel"]
+        if k not in stand:
+            stand[k] = db.aufgaben_stand(gid, conn.service_id, namen, a["von"], jetzt)
+            fertig[k] = db.aufgaben_erledigt(conn.service_id, k, _aufgaben_wer(uid, namen))
+    return [{**a, "stand": min(a["ziel"], _aufgabe_fortschritt(a, stand[a["schluessel"]])), "abgeholt": a["id"] in fertig[a["schluessel"]]}
+            for a in aufgaben]
+
+
+def _aufgabe_fortschritt(a: Dict[str, Any], stand: Dict[str, Any]) -> int:
+    typ = a["typ"]
+    if typ == "spielzeit":
+        return int(stand["sekunden"]) // 60
+    if typ in ("kills", "opfer"):
+        waffe = str(a.get("waffe") or "").lower()
+        treffer = [k[0] for k in stand["kills"] if k[1] >= a.get("meter", 0) and waffe in k[2] and a.get("ort") in (None, k[3])]
+        return len(treffer) if typ == "kills" else len(set(treffer))
+    return sum(n for art, ort, n in stand["aktionen"] if art in _AUFGABEN_AKTIONEN[typ] and a.get("ort") in (None, ort))
+
+
+def _aufgaben_wer(uid: int, namen: List[str]) -> List[str]:
+    return [f"u:{uid}"] + [f"n:{n.lower()}" for n in namen]
+
+
+def _aufgabe_satz(a: Dict[str, Any], en: bool) -> str:
+    z, typ = a["ziel"], a["typ"]
+    if en:
+        zusatz = ((f" from at least {a['meter']} m" if a.get("meter") else "") + (f" with {a['waffe']}" if a.get("waffe") else "")
+                  + (f" near {a['ort']}" if a.get("ort") else ""))
+        return {"spielzeit": f"Play for {z} minutes", "login": "Log in to the server once" if z == 1 else f"Log in to the server {z}×",
+                "kills": ("Get a kill" if z == 1 else f"Get {z} kills") + zusatz,
+                "opfer": ("Kill a player" if z == 1 else f"Kill {z} different players") + zusatz,
+                "bauen": f"Build or place something {z}×{zusatz}", "flagge": ("Raise a flag" if z == 1 else f"Raise a flag {z}×") + zusatz,
+                "emote": ("Use an emote" if z == 1 else f"Use {z} emotes") + zusatz}[typ]
+    zusatz = ((f" nahe {a['ort']}" if a.get("ort") else "") + (f" mit {a['waffe']}" if a.get("waffe") else "")
+              + (f" aus mindestens {a['meter']} m" if a.get("meter") else ""))
+    return {"spielzeit": f"{z} Minuten spielen", "login": "Einmal auf dem Server einloggen" if z == 1 else f"{z}× auf dem Server einloggen",
+            "kills": f"{'Einen Kill' if z == 1 else f'{z} Kills'}{zusatz} erzielen",
+            "opfer": f"{'Einen Spieler' if z == 1 else f'{z} verschiedene Spieler'}{zusatz} töten",
+            "bauen": f"{z}×{zusatz} bauen oder etwas platzieren", "flagge": f"{'Eine Flagge' if z == 1 else f'{z}× eine Flagge'}{zusatz} hissen",
+            "emote": f"{'Ein Emote' if z == 1 else f'{z} Emotes'}{zusatz} zeigen"}[typ]
+
+
+def _aufgaben_auszahlen_sync(conn: ServerConnection, jetzt: float) -> Dict[int, List[Dict[str, Any]]]:
+    """Fertige Aufgaben gutschreiben. Gibt je Discord-Konto die gerade bezahlten zurueck. Derselbe atomare Eintrag wie beim
+    Abholen von Hand: doppelt bezahlt wird nichts, auch nicht wenn beides zugleich passiert."""
+    aufgaben = _aufgaben_aktuell(conn, jetzt)
+    aktiv = db.heute_aktiv(conn.service_id, jetzt) if aufgaben else set()
+    bezahlt: Dict[int, List[Dict[str, Any]]] = {}
+    if not aktiv:
+        return bezahlt
+    for gid in conn.guild_ids:
+        for uid, namen in db.links_der_guild(int(gid)).items():
+            if not any(n.lower() in aktiv for n in namen):
+                continue
+            for a in _aufgaben_mit_stand(conn, int(gid), uid, namen, aufgaben, jetzt):
+                if not a["abgeholt"] and a["stand"] >= a["ziel"] and db.aufgabe_abholen(
+                        conn.service_id, a["schluessel"], a["id"], _aufgaben_wer(uid, namen), jetzt):
+                    db.add_wallet(int(gid), uid, a["belohnung"])
+                    bezahlt.setdefault(uid, []).append(a)
+    return bezahlt
+
+
+async def _aufgaben_auszahlen(conn: ServerConnection, jetzt: float) -> int:
+    e = _aufgaben_einstellungen(conn)
+    if not e["enabled"] or not e["auto"]:
+        return 0
+    bezahlt: Dict[int, List[Dict[str, Any]]] = {}
+    # Kurz nach Mitternacht (UTC) auch den Vortag (samt Woche und Monat) noch einmal: was um 23:59 fertig wurde, soll nicht verfallen.
+    seit_mitternacht = jetzt % 86400
+    for zeitpunkt in ([jetzt - seit_mitternacht - 1] if seit_mitternacht < 900 else []) + [jetzt]:
+        for uid, liste in (await _dash_run(_aufgaben_auszahlen_sync, conn, zeitpunkt)).items():
+            bezahlt.setdefault(uid, []).extend(liste)
+    for uid, liste in bezahlt.items():
+        en = _dm_englisch(uid, conn)
+        embed = discord.Embed(title="🏆 Task completed" if en else "🏆 Aufgabe geschafft", color=0xF1C40F, description=(
+            "\n".join(f"✅ {_aufgabe_satz(a, en)} · **+{_fmt_money(a['belohnung'], conn)}**" for a in liste)
+            + (f"\n\nThe reward is already in your wallet on **{conn.name}**." if en
+               else f"\n\nDie Belohnung ist schon in deinem Wallet auf **{conn.name}**.")))
+        _hintergrund(_spieler_dm(uid, embed))
+    return sum(len(liste) for liste in bezahlt.values())
+
+
+async def api_me_aufgaben(request: web.Request) -> web.Response:
+    ctx, denied = await _spieler_ctx(request)
+    if denied is not None:
+        return denied
+    conn, gid, uid, jetzt = ctx["conn"], ctx["gid"], ctx["uid"], time.time()
+    namen = [str(r["ingame_name"]) for r in db.get_links_by_user(gid, uid)]
+    aufgaben = await _dash_run(_aufgaben_mit_stand, conn, gid, uid, namen, _aufgaben_aktuell(conn, jetzt), jetzt)
+    return ok({"aktiv": bool(aufgaben), "auto": _aufgaben_einstellungen(conn)["auto"], "verknuepft": bool(namen), "aufgaben": [
+        {**a, "belohnung_text": _spieler_geld(conn, a["belohnung"])} for a in aufgaben]})
+
+
+async def post_me_aufgaben_abholen(request: web.Request) -> web.Response:
+    ctx, denied = await _spieler_ctx(request)
+    if denied is not None:
+        return denied
+    denied = _dash_rate_limited(request, "me.aufgaben", 1)
+    if denied is not None:
+        return denied
+    data = await body(request)
+    conn, gid, uid, en, jetzt = ctx["conn"], ctx["gid"], ctx["uid"], _spieler_en(request, ctx["sess"], data), time.time()
+    a = next((x for x in _aufgaben_aktuell(conn, jetzt) if x["id"] == str(data.get("id") or "")), None)
+    if a is None:
+        return err("Diese Aufgabe gibt es gerade nicht (mehr)." if not en else "This task is not available right now (any more).", 404)
+    namen = [str(r["ingame_name"]) for r in db.get_links_by_user(gid, uid)]
+    if not namen:
+        return err("Verknüpfe zuerst deinen Ingame-Namen mit /link." if not en else "Link your in-game name with /link first.", 409)
+    a, = await _dash_run(_aufgaben_mit_stand, conn, gid, uid, namen, [a], jetzt)
+    if not a["abgeholt"] and a["stand"] < a["ziel"]:
+        return err("Diese Aufgabe ist noch nicht geschafft." if not en else "This task is not finished yet.", 409)
+    if not db.aufgabe_abholen(conn.service_id, a["schluessel"], a["id"], _aufgaben_wer(uid, namen), jetzt):
+        return err("Die Belohnung ist schon abgeholt." if not en else "The reward has already been collected.", 409)
+    wallet, _bank = db.add_wallet(gid, uid, a["belohnung"])
+    return ok({"belohnung_text": _spieler_geld(conn, a["belohnung"]), "wallet_text": _spieler_geld(conn, wallet)})
+
+
+async def api_economy_aufgaben(request: web.Request) -> web.Response:
+    """Aufgaben dieses Servers lesen (GET) oder speichern (POST)."""
+    conn, denied = _session_conn(request)
+    if denied is not None:
+        return denied
+    denied = await _dash_gate(request, conn, "economy", "edit" if request.method == "POST" else "view")
+    if denied is not None:
+        return denied
+    if request.method == "POST":
+        denied = _dash_rate_limited(request, "economy.aufgaben", 3)
+        if denied is not None:
+            return denied
+        geprueft = _aufgaben_pruefen(await body(request))
+        if isinstance(geprueft, str):
+            return err(geprueft)
+        _conn_store(conn, "tagesaufgaben", geprueft)
+    return ok({**_aufgaben_einstellungen(conn), "typen": {k: {"min": v[0], "max": v[1]} for k, v in _AUFGABEN_TYPEN.items()},
+               "bedingungen": _AUFGABEN_BEDINGUNGEN, "orte": _aufgaben_orte(_aktuelle_karte(conn)), "karte": _aktuelle_karte(conn),
+               "waffen": list(dict.fromkeys(db.kill_waffen(conn.service_id) + list(_AUFGABEN_WAFFEN))),
+               "faktor": _AUFGABEN_ZEITRAUM, "max": _AUFGABEN_MAX, "laufend": [a["id"] for a in _aufgaben_aktuell(conn, time.time())]})
 
 
 def _anzahl_oder_none(v: Any) -> Optional[float]:
@@ -62376,6 +63344,11 @@ def build_app() -> web.Application:
     r.add_get("/api/me/shop", api_me_shop)
     r.add_post("/api/me/shop/buy", post_me_shop_buy)
     r.add_post("/api/me/shop/cart", post_me_shop_cart)
+    r.add_get("/api/me/mitglieder", api_me_mitglieder)
+    r.add_get("/api/me/einstellungen", api_me_einstellungen)
+    r.add_post("/api/me/einstellungen", api_me_einstellungen)
+    r.add_get("/api/me/aufgaben", api_me_aufgaben)
+    r.add_post("/api/me/aufgaben/abholen", post_me_aufgaben_abholen)
     r.add_post("/api/me/quote", post_me_quote)
     r.add_get("/api/me/roles", api_me_roles)
     r.add_post("/api/me/roles/buy", post_me_roles_buy)
@@ -62538,6 +63511,10 @@ def build_app() -> web.Application:
     r.add_post("/api/shop/items", create_item)
     r.add_put("/api/shop/items/{name}", update_item)
     r.add_delete("/api/shop/items/{name}", delete_item)
+    r.add_post("/api/shop/items/{name}/angebot", api_shop_angebot)
+    r.add_delete("/api/shop/items/{name}/angebot", api_shop_angebot)
+    r.add_get("/api/shop/statistik", api_shop_statistik)
+    r.add_post("/api/shop/geschenke", api_shop_geschenke)
     r.add_post("/api/shop/categories", add_category)
     r.add_get("/api/shop/rentals", api_shop_rentals_list)
     r.add_get("/api/shop/rentals/vorlagen", api_shop_rentals_vorlagen)
@@ -62723,6 +63700,8 @@ def build_app() -> web.Application:
     r.add_post("/api/economy/money", api_economy_money)
     r.add_get("/api/economy/config", api_economy_get_config)
     r.add_post("/api/economy/config", api_economy_set_config)
+    r.add_get("/api/economy/aufgaben", api_economy_aufgaben)
+    r.add_post("/api/economy/aufgaben", api_economy_aufgaben)
     r.add_get("/api/economy/actions", api_economy_actions_get)
     r.add_post("/api/economy/actions", api_economy_actions_set)
 
@@ -63366,6 +64345,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "7669dcb4c7cef2b712482e6d94f94e4a3498a23f60d9bc68d046728b9b420267",
     ),
     "styles.css": (
+        "bf41d77b1de704e48b6462a678d2bdd201951c95da096726195143ab9eaf84c8",
         "8a6b5a55234e89bb8f309c5b4328c1e3f792e118bc3c17d571cf283113293319",
         "544bc0fa23393c73295964347bac10ccd5ab4e23b39ae8d1def69f4dd5926ab4",
         "e6c4e72b52ce3ae68336b3414d75e5b3eb26b460b836eb3da00eb612e262c72d",
@@ -63431,6 +64411,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "3e8f3446b769d3d35f95bf691ffdf82beebbaff95872170c285fb2869780f93f",
     ),
     "app.js": (
+        "e8a2019d021ede11528fb586dda31583fe757c4eafc8da490d99be0a69aa8845",
         "79ca960722919b198e4b7025cf42427145af7e1589953783f7ad1ad8f1b23d91",
         "472441a5f1c6995403f39669fd7e95f02fe3a1d0ef7fc8b74e4ee0b4546c9836",
         "4925acc2d033828f701fd6f14b68b920575a9efe1121e42dbe0d01d6e78951ac",
