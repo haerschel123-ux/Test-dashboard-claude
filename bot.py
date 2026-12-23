@@ -64345,6 +64345,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "7669dcb4c7cef2b712482e6d94f94e4a3498a23f60d9bc68d046728b9b420267",
     ),
     "styles.css": (
+        "d043d3746ab2c42ce7cab41f623022efea80a4d027a7f0e534d920d521ef1cd5",
         "bf41d77b1de704e48b6462a678d2bdd201951c95da096726195143ab9eaf84c8",
         "8a6b5a55234e89bb8f309c5b4328c1e3f792e118bc3c17d571cf283113293319",
         "544bc0fa23393c73295964347bac10ccd5ab4e23b39ae8d1def69f4dd5926ab4",
@@ -64411,6 +64412,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "3e8f3446b769d3d35f95bf691ffdf82beebbaff95872170c285fb2869780f93f",
     ),
     "app.js": (
+        "e83bfa27a782fd71c5f8ae3a2cfc995fa0e4811593b5ba21a37bcbc1512cc257",
         "e8a2019d021ede11528fb586dda31583fe757c4eafc8da490d99be0a69aa8845",
         "79ca960722919b198e4b7025cf42427145af7e1589953783f7ad1ad8f1b23d91",
         "472441a5f1c6995403f39669fd7e95f02fe3a1d0ef7fc8b74e4ee0b4546c9836",
