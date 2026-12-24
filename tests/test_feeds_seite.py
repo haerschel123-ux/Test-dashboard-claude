@@ -168,8 +168,8 @@ def test_favoriten_nur_bekannte_tools(konto, roh):
 
 
 def test_datenschutz_nennt_die_neuen_daten():
-    for text, worte in ((bot._DATENSCHUTZ_DE, ("Aussehen des", "Favoriten", "static.xam.nu", "cdn.discordapp.com", "24. Dezember 2026", "Spieler-Meldungen:", "Auktionen:", "Abstimmungen:", "180 Tage")),
-                        (bot._DATENSCHUTZ_EN, ("appearance of the dashboard", "favourites", "static.xam.nu", "cdn.discordapp.com", "24 December 2026", "Player reports:", "Auctions:", "Polls:", "180 days"))):
+    for text, worte in ((bot._DATENSCHUTZ_DE, ("Aussehen des", "Favoriten", "maps.izurvive.com", "nasdaramap.com", "cdn.discordapp.com", "24. Dezember 2026", "Spieler-Meldungen:", "Auktionen:", "Abstimmungen:", "180 Tage")),
+                        (bot._DATENSCHUTZ_EN, ("appearance of the dashboard", "favourites", "maps.izurvive.com", "nasdaramap.com", "cdn.discordapp.com", "24 December 2026", "Player reports:", "Auctions:", "Polls:", "180 days"))):
         for wort in worte:
             assert wort in text, wort
 

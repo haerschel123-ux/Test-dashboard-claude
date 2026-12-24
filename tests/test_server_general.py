@@ -99,8 +99,8 @@ def test_karten_link_xam():
 
 
 def test_tile_url_stile():
-    assert "/topographic/" in bot._tile_url("ChernarusPlus")
-    assert "/satellite/" in bot._tile_url("ChernarusPlus", "sat")
+    assert "/ChernarusPlus-Top/" in bot._tile_url("ChernarusPlus")
+    assert "/ChernarusPlus-Sat/" in bot._tile_url("ChernarusPlus", "sat")
     assert bot._tile_url("Unbekannt") == ""
 
 

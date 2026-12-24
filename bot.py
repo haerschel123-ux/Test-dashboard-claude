@@ -59746,17 +59746,15 @@ DEFAULT_MAP_SIZES = {
     "Nasdara": 16384,
 }
 
-# Kanonischer Map-Name → Ordner der öffentlichen Kachelquelle (xam.nu).
-# Die Kacheln lädt der Browser direkt – unabhängig von der Host-Netzpolicy.
+# Kanonischer Map-Name → Ordner bei dayz.xam.nu, nur fuer Kartenlinks. Die Kacheln dort sind seit Dezember 2026 fuer
+# fremde Seiten gesperrt (403), deshalb kommen die Kartenbilder von iZurvive (_IZURVIVE_TEMPLATE).
 _XAM_FOLDER = {
     "ChernarusPlus": "chernarusplus",
     "Livonia": "livonia",
     "Sakhal": "sakhal",
-    # Nur fuer Kartenlinks (dayz.xam.nu/nasdara/...); die xam-Kacheln sind noch
-    # ein Platzhalter, deshalb gilt fuer Kacheln _MAP_TILE_TEMPLATES.
     "Nasdara": "nasdara",
 }
-# Kachelquellen, die den xam-Pfad ersetzen. Nasdara: inoffizielle Kacheln von
+# Kachelquellen anstelle von iZurvive. Nasdara: inoffizielle Kacheln von
 # nasdaramap.com (Satellit: native Zoomstufen 0-6, "Papierkarte" fuer Topo:
 # 0-4). Der Browser laedt sie direkt, eingebettet wird nichts (Bohemia-
 # Urheberrecht); ueber config["dashboard_map_tiles"] austauschbar.
@@ -59766,7 +59764,12 @@ _MAP_TILE_TEMPLATES = {
         "topo": "https://nasdaramap.com/tiles/nasdara/nasdara_paper/{z}/{x}/{y}.webp",
     },
 }
-_XAM_TEMPLATE = "https://static.xam.nu/dayz/maps/{folder}/1.27/topographic/{{z}}/{{x}}/{{y}}.webp"
+# iZurvive: die Kacheln laedt der Browser direkt. "Top" = Papierkarte, "Sat" = Satellit.
+_IZURVIVE_TEMPLATE = "https://maps.izurvive.com/maps/{karte}-{stil}/1.30.6/tiles/{{z}}/{{x}}/{{y}}.webp"
+_IZURVIVE_KARTEN = ("ChernarusPlus", "Livonia", "Sakhal")
+# Anteil des Kachelbilds, den die Spielwelt einnimmt, gemessen ab der Suedwest-Ecke. Bei Chernarus ist das Bild groesser als die
+# Welt (iZurvive nennt das mapCoverage) - ohne diesen Wert saessen Spieler und Zonen bis zu 550 m daneben.
+_IZURVIVE_DECKUNG = {"ChernarusPlus": 0.9644165039}
 TILE_MAX_NATIVE_ZOOM = 7
 # Hoechste echte Zoomstufe je Karte und Stil, falls abweichend von TILE_MAX_NATIVE_ZOOM.
 _MAP_MAX_NATIVE_ZOOM = {"Nasdara": {"sat": 6, "topo": 4}}
@@ -59781,22 +59784,29 @@ def _world_size(map_name: str) -> int:
 
 
 def _tile_url(map_name: str, stil: str = "topo") -> str:
-    """Kachel-URL je Karte und Stil (``topo``/``sat``): config-Override →
-    xam.nu-Default → '' (dann Fallback). Satellit-Pfad ``satellite`` an
-    static.xam.nu geprueft (HTTP 200)."""
+    """Kachel-URL je Karte und Stil (``topo``/``sat``): config-Override → eigene Quelle der Karte → iZurvive →
+    '' (dann Fallback)."""
     override = (cfg.config.get("dashboard_map_tiles") or {}).get(map_name)
     if override:
         return str(override)
     if map_name in _MAP_TILE_TEMPLATES:
         vorlagen = _MAP_TILE_TEMPLATES[map_name]
         return vorlagen.get(stil) or vorlagen["sat"]
-    folder = _XAM_FOLDER.get(map_name)
-    if not folder:
+    if map_name not in _IZURVIVE_KARTEN:
         return ""
-    url = _XAM_TEMPLATE.format(folder=folder)
-    if stil == "sat":
-        url = url.replace("/topographic/", "/satellite/")
-    return url
+    return _IZURVIVE_TEMPLATE.format(karte=map_name, stil="Sat" if stil == "sat" else "Top")
+
+
+def _tile_deckung(url: str) -> float:
+    """Anteil der Spielwelt am Kachelbild (1 = deckungsgleich), siehe _IZURVIVE_DECKUNG. Haengt an der Adresse, damit auch
+    eine von Hand eingetragene iZurvive-Quelle passt."""
+    return next((d for k, d in _IZURVIVE_DECKUNG.items() if f"maps.izurvive.com/maps/{k}-" in url), 1.0)
+
+
+def _tile_quelle(url: str) -> Optional[Dict[str, str]]:
+    """Wessen Kartenbilder das sind - steht klein auf der Karte."""
+    return next(({"name": n, "url": u} for teil, n, u in (("maps.izurvive.com/", "iZurvive", "https://www.izurvive.com/"),
+                                                          ("nasdaramap.com/", "nasdaramap.com", "https://nasdaramap.com/")) if teil in url), None)
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -59840,7 +59850,7 @@ async def _fetch_tile(session: "aiohttp.ClientSession", url: str) -> Optional[by
 
 async def _build_faction_map_base(map_name: str, stil: str = "topo") -> Optional[Any]:
     """Setzt das Basis-Kartenbild fuer /faction map zusammen (Kacheln von
-    static.xam.nu bei Zoom _FACTION_MAP_ZOOM) und cacht es auf Platte UND im
+    der Kachelquelle bei Zoom _FACTION_MAP_ZOOM) und cacht es auf Platte UND im
     Prozessspeicher – ein /faction map lädt die Kacheln nur beim allerersten
     Aufruf pro Karte neu, jeder weitere Aufruf (auch nach einem Neustart)
     nutzt die gespeicherte Fassung."""
@@ -59886,6 +59896,10 @@ async def _build_faction_map_base(map_name: str, stil: str = "topo") -> Optional
             continue
     if geladen == 0:
         return None  # Kachel-Server komplett nicht erreichbar
+    deckung = _tile_deckung(template)
+    if deckung < 1:                                             # nur den Teil mit der Spielwelt behalten (Suedwest-Ecke)
+        g = canvas.width
+        canvas = canvas.resize((g, g), _PILImage.Resampling.BICUBIC, box=(0, g - g * deckung, g * deckung, g))
     try:
         canvas.save(disk_path, "WEBP", quality=85)
     except Exception:  # noqa: BLE001 – Cache ist nur eine Beschleunigung, kein Muss
@@ -63056,9 +63070,10 @@ def _map_meta_daten(conn: ServerConnection) -> Dict[str, Any]:
         "world_size": _world_size(map_name),
         "tile_url": _tile_url(map_name, stil),      # XYZ-Template ({z}/{x}/{y}), Browser lädt es
         "tile_style": stil,
+        "tile_deckung": _tile_deckung(_tile_url(map_name, stil)), "tile_quelle": _tile_quelle(_tile_url(map_name, stil)),
         "tile_max_native_zoom": _MAP_MAX_NATIVE_ZOOM.get(map_name, {}).get(stil, TILE_MAX_NATIVE_ZOOM),
         # Beide Stile fuer den Umschalter auf der Karte (Satellit/Papier); gleiche Adresse = kein Umschalter.
-        "tile_varianten": {k: {"url": _tile_url(map_name, k),
+        "tile_varianten": {k: {"url": _tile_url(map_name, k), "deckung": _tile_deckung(_tile_url(map_name, k)),
                                "max_native": _MAP_MAX_NATIVE_ZOOM.get(map_name, {}).get(k, TILE_MAX_NATIVE_ZOOM)}
                            for k in _MAP_IMAGE_STYLES},
         "image": f"/maps/{map_name}.jpg",     # optionales eigenes Bild (ImageOverlay), falls vorhanden
@@ -64256,14 +64271,15 @@ Angaben verlassen dein Gerät nicht. Rechtsgrundlage: § 25 Abs. 2 Nr. 2 TDDDG u
 lit. f DSGVO (berechtigtes Interesse an einer Anzeige nach deinen Wünschen).</p>
 <p><b>Kartenbilder und Profilbilder:</b> Zeigt das Dashboard oder der Spielerbereich eine
 Landkarte (auch die kleine Karte auf der Übersicht), lädt dein Browser die Kartenbilder
-direkt von <code>static.xam.nu</code>, dem Kartendienst der Seite dayz.xam.nu. Profilbilder
+direkt von <code>maps.izurvive.com</code> (Kartendienst iZurvive), für die Karte Nasdara von
+<code>nasdaramap.com</code>. Profilbilder
 und Server-Emojis kommen direkt von Discord (<code>cdn.discordapp.com</code>). Dabei wird
 technisch bedingt deine IP-Adresse an den jeweiligen Anbieter übermittelt. Rechtsgrundlage:
 Art. 6 Abs. 1 lit. f DSGVO (Interesse an der Darstellung der Karte und der Profile).
 Schriften liefert dieser Dienst selbst aus.</p>
 <h2>18. Empfänger und Auftragsverarbeiter</h2>
 <p>Je nach Verarbeitung sind Empfänger: Discord (Login, Bot, Veröffentlichung in
-Kanälen, Profilbilder), der Kartendienst xam.nu (Kartenbilder, siehe Ziffer 17), Nitrado
+Kanälen, Profilbilder), die Kartendienste iZurvive und nasdaramap.com (Kartenbilder, siehe Ziffer 17), Nitrado
 (dein eigener Server-Zugang), PebbleHost (Hosting), OpenRouter und
 das gewählte KI-Modell (nur bei aktivem KI-Helfer), proxycheck.io (nur bei aktiver
 VPN-Prüfung), die Betreiber der Discord-Server, auf denen du verifiziert wirst (nur
@@ -64492,14 +64508,15 @@ the last two do not leave your device. Legal basis: Section 25(2) No. 2 TDDDG an
 Art. 6(1)(f) GDPR (legitimate interest in a display according to your wishes).</p>
 <p><b>Map images and profile pictures:</b> When the dashboard or the player area shows a
 map (including the small map on the overview), your browser loads the map images directly
-from <code>static.xam.nu</code>, the map service of dayz.xam.nu. Profile pictures and
+from <code>maps.izurvive.com</code> (map service iZurvive), for the Nasdara map from
+<code>nasdaramap.com</code>. Profile pictures and
 server emojis come directly from Discord (<code>cdn.discordapp.com</code>). For technical
 reasons, your IP address is transmitted to the respective provider. Legal basis:
 Art. 6(1)(f) GDPR (interest in displaying the map and profiles). Fonts are served by this
 service itself.</p>
 <h2>18. Recipients and processors</h2>
 <p>Depending on the processing, recipients are: Discord (login, bot, publication in
-channels, profile pictures), the map service xam.nu (map images, see Section 17), Nitrado
+channels, profile pictures), the map services iZurvive and nasdaramap.com (map images, see Section 17), Nitrado
 (your own server access), PebbleHost (hosting), OpenRouter and the
 selected AI model (only with the AI helper enabled), proxycheck.io (only with the VPN
 check enabled), the operators of the Discord servers where you are verified (only the
@@ -66074,6 +66091,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "7669dcb4c7cef2b712482e6d94f94e4a3498a23f60d9bc68d046728b9b420267",
     ),
     "styles.css": (
+        "e063140daa349c3b36638da7659819722cd8c5d2effc2000256c626c542af89a",
         "b4382ad8da28f14ec7d1d01a6d6cf78dfe35191dfdc130254b4718e6f2583b14",
         "a8d048a21111652396f006fb58ced63b98c881342c78b12620419d6f1d670fe8",
         "d043d3746ab2c42ce7cab41f623022efea80a4d027a7f0e534d920d521ef1cd5",
@@ -66143,6 +66161,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "3e8f3446b769d3d35f95bf691ffdf82beebbaff95872170c285fb2869780f93f",
     ),
     "app.js": (
+        "c9335055b10b3b759b4941b8a9d16ebf12a21d74c8d728e71bc0ab772664ad15",
         "06b1a4b8c8157bdf1defa11de521d0428c162fa4493f919bfa1cbe7541be3905",
         "8b04c20a915c853d91016f6c6f9421c0a63a36c1e632bb3404ad4bbc97f689c5",
         "e83bfa27a782fd71c5f8ae3a2cfc995fa0e4811593b5ba21a37bcbc1512cc257",
@@ -66435,6 +66454,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "b921e8c7925fbf4a6bec564fa49989d323513a6be2a6a400a23d009e8d8698eb",
     ),
     "map.js": (
+        "aa939d8c6a9df23299a52555295474be9b26b25294ee208fa3f77f645cc3d0da",
         "e5e0b3a512c5badc65c97c088b47bb27ae38552789603fb846af64b363ae464b",
         "4599bc6a735552954b49f115b39748b418553d44ec8d3bbe3ea67c5beb3ac0da",
         "13052daa06af52e48146d9683438088ff94f759ff72c414b78104e0be4e4abc3",

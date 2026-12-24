@@ -72,8 +72,34 @@ def test_kacheln_satellit_und_papierkarte(monkeypatch):
     assert bot._MAP_MAX_NATIVE_ZOOM["Nasdara"] == {"sat": 6, "topo": 4}
     # Faction-Map (Zoom 2) baut daraus genau die Kachel-Adressen
     assert "/2/1/3.webp" in sat.format(z=2, x=1, y=3)
-    # andere Karten behalten die xam-Kacheln
-    assert "static.xam.nu/dayz/maps/sakhal/" in bot._tile_url("Sakhal", "topo")
+    # die anderen Karten kommen von iZurvive
+    assert "maps.izurvive.com/maps/Sakhal-Top/" in bot._tile_url("Sakhal", "topo") and bot._tile_deckung(sat) == 1
+
+
+def test_kachelbild_von_chernarus_ist_groesser_als_die_welt(monkeypatch):
+    monkeypatch.setattr(bot.cfg, "config", {})
+    d = {k: bot._tile_deckung(bot._tile_url(k, "sat")) for k in ("ChernarusPlus", "Livonia", "Sakhal", "Nasdara")}
+    assert 0.96 < d.pop("ChernarusPlus") < 0.97 and set(d.values()) == {1}
+    assert not any("xam.nu" in bot._tile_url(k, s) for k in bot.DEFAULT_MAP_SIZES for s in ("sat", "topo"))
+
+
+def test_faction_karte_schneidet_auf_die_spielwelt_zu(monkeypatch, tmp_path):
+    """Rot markierte Kachelbild-Ecke Nordost muss verschwinden, die Suedwest-Ecke bleibt."""
+    import asyncio
+    import io
+    from PIL import Image
+    monkeypatch.chdir(tmp_path); monkeypatch.setattr(bot.cfg, "config", {}); monkeypatch.setattr(bot, "_faction_map_base_cache", {})
+
+    async def kachel(_s, url):
+        x, y = int(url.split("/")[-2]), int(url.split("/")[-1].split(".")[0])
+        im = Image.new("RGB", (256, 256), (0, 0, 255) if (x, y) == (0, 3) else (0, 255, 0))
+        if x == 3:
+            im.paste((255, 0, 0), (230, 0, 256, 256))              # rechter Rand: ausserhalb der Spielwelt
+        b = io.BytesIO(); im.save(b, "PNG"); return b.getvalue()
+    monkeypatch.setattr(bot, "_fetch_tile", kachel)
+    c, li = (asyncio.run(bot._build_faction_map_base(k)) for k in ("ChernarusPlus", "Livonia"))
+    assert c.size == li.size == (1024, 1024) and c.getpixel((5, 1018)) == (0, 0, 255)
+    assert c.getpixel((1015, 500))[1] > 200 and li.getpixel((1015, 500)) == (255, 0, 0)
 
 
 def test_kachel_override_gewinnt(monkeypatch):

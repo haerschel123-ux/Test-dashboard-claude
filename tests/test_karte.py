@@ -306,9 +306,10 @@ def test_meta_nennt_beide_kachelstile_mit_echter_zoomstufe(welt):
     assert meta["tile_style"] in v and meta["tile_url"] == v[meta["tile_style"]]["url"]
 
 
-def test_meta_normale_karte_hat_beide_stile_auf_den_xam_adressen(welt):
-    v = bot._map_meta_daten(welt.a)["tile_varianten"]
-    assert "/satellite/" in v["sat"]["url"] and "/topographic/" in v["topo"]["url"]
+def test_meta_normale_karte_hat_beide_stile_mit_quelle(welt):
+    m = bot._map_meta_daten(welt.a); v = m["tile_varianten"]
+    assert "/Livonia-Sat/" in v["sat"]["url"] and "/Livonia-Top/" in v["topo"]["url"]
+    assert m["tile_deckung"] == v["sat"]["deckung"] == 1 and m["tile_quelle"]["name"] == "iZurvive"
     assert v["sat"]["max_native"] == v["topo"]["max_native"] == bot.TILE_MAX_NATIVE_ZOOM
 
 
