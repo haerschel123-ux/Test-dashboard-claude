@@ -5017,7 +5017,7 @@ class ServerConnection:
         # Neustarts ausloesen.
         "map_name", "auto_restart_schedule", "auto_restart_after_purchase",
         "welcome_message", "leave_message", "reaction_roles",
-        "ticket_categories", "ticket_open", "ticket_language", "ticket_transcript_channel",
+        "ticket_categories", "ticket_open", "ticket_language", "ticket_transcript_channel", "melde_kategorie",
         "level_system", "honeypot", "wortfilter", "gluecksrad", "live_karte", "kredite", "verifizierung", "guild_daten",
         # Social-Benachrichtigungen: Feed-Adressen (koennen Zugangsschluessel enthalten) gehoeren genau einer Guild.
         "social_feeds",
@@ -5577,7 +5577,7 @@ class ConnectionRegistry:
 # GuildSicht.
 _GUILD_SCHLUESSEL_GRUPPEN: Tuple[Tuple[str, ...], ...] = (
     ("welcome_message",), ("leave_message",), ("reaction_roles",),
-    ("ticket_categories", "ticket_open", "ticket_language", "ticket_transcript_channel"),
+    ("ticket_categories", "ticket_open", "ticket_language", "ticket_transcript_channel", "melde_kategorie"),
     ("level_system",), ("honeypot",), ("wortfilter",), ("gluecksrad",), ("live_karte",), ("kredite",), ("verifizierung",), ("ki_helfer",), ("social_feeds",),
     ("giveaways", "giveaway_farbe", "giveaway_required_role_id"),
     ("ban_immune_role_ids",), ("link_add_role_ids", "link_remove_role_ids"),
@@ -14503,7 +14503,7 @@ class TicketChannelView(discord.ui.View):
         sprache = _ticket_sprache(conn)
         kategorie = next((k for k in _ticket_categories(conn)
                           if int(k.get("id") or 0) == int(ticket.get("category_id") or 0)), None)
-        support_rollen = _ticket_support_rollen(conn, kategorie) if kategorie else []
+        support_rollen = _ticket_support_rollen(conn, kategorie or ticket)
         member = interaction.user
         if not isinstance(member, discord.Member) or \
                 not any(r.id in {sr.id for sr in support_rollen} for r in member.roles):
@@ -14526,7 +14526,7 @@ class TicketChannelView(discord.ui.View):
         sprache = _ticket_sprache(conn)
         kategorie = next((k for k in _ticket_categories(conn)
                           if int(k.get("id") or 0) == int(ticket.get("category_id") or 0)), None)
-        support_rollen = _ticket_support_rollen(conn, kategorie) if kategorie else []
+        support_rollen = _ticket_support_rollen(conn, kategorie or ticket)
         member = interaction.user
         ist_ersteller = str(member.id) == str(ticket.get("user_id"))
         ist_support = isinstance(member, discord.Member) and \
@@ -14688,7 +14688,7 @@ class TicketArchivedView(discord.ui.View):
                          member: Any) -> bool:
         kategorie = next((k for k in _ticket_categories(conn)
                           if int(k.get("id") or 0) == int(ticket.get("category_id") or 0)), None)
-        support_rollen = _ticket_support_rollen(conn, kategorie) if kategorie else []
+        support_rollen = _ticket_support_rollen(conn, kategorie or ticket)
         return isinstance(member, discord.Member) and \
             any(r.id in {sr.id for sr in support_rollen} for r in member.roles)
 
@@ -14746,6 +14746,24 @@ class TicketArchivedView(discord.ui.View):
             view=TicketDeleteConfirmView(self.service_id, self.ticket_id, interaction.guild_id), ephemeral=True)
 
 
+def _ticket_eintragen(conn: ServerConnection, kanal_id: int, user_id: int, kategorie_id: Any, **mehr: Any) -> Dict[str, Any]:
+    """Einen neuen Ticket-Kanal in die Liste aufnehmen (mit fortlaufender Nummer) und speichern."""
+    eintraege = _ticket_open(conn)
+    if len(eintraege) >= _TICKET_OPEN_MAX:
+        # Aelteste archivierte Eintraege zuerst raeumen, damit die Liste
+        # nicht unbegrenzt waechst - offene/uebernommene Tickets bleiben.
+        archiviert = [e for e in eintraege if e.get("status") == "archived"]
+        for e in archiviert[:max(1, len(eintraege) - _TICKET_OPEN_MAX + 1)]:
+            eintraege.remove(e)
+    neu = {"id": None, "channel_id": str(kanal_id), "user_id": str(user_id),
+           "category_id": kategorie_id, "status": "open", "claimed_by": None,
+           "created_at": datetime.now(timezone.utc).isoformat(), **mehr}
+    eintraege.append(neu)
+    _ensure_ticket_ids(eintraege)
+    _conn_store(conn, "ticket_open", eintraege)
+    return neu
+
+
 async def _ticket_erstellen(interaction: discord.Interaction, conn: ServerConnection,
                             kategorie: Dict[str, Any]) -> None:
     """Legt fuer interaction.user einen privaten Ticket-Kanal an: nur
@@ -14758,7 +14776,7 @@ async def _ticket_erstellen(interaction: discord.Interaction, conn: ServerConnec
 
     sprache = _ticket_sprache(conn)
     offene = [t for t in _ticket_open(conn)
-             if str(t.get("user_id")) == str(interaction.user.id) and t.get("status") != "archived"]
+             if str(t.get("user_id")) == str(interaction.user.id) and t.get("status") != "archived" and not t.get("fall")]
     if offene:
         bestehender = guild.get_channel(int(offene[0].get("channel_id") or 0))
         if bestehender is None:
@@ -14800,19 +14818,7 @@ async def _ticket_erstellen(interaction: discord.Interaction, conn: ServerConnec
             sprache, f"❌ Ticket-Kanal konnte nicht erstellt werden: {e}",
             f"❌ Could not create the ticket channel: {e}"), ephemeral=True)
 
-    eintraege = _ticket_open(conn)
-    if len(eintraege) >= _TICKET_OPEN_MAX:
-        # Aelteste archivierte Eintraege zuerst raeumen, damit die Liste
-        # nicht unbegrenzt waechst - offene/uebernommene Tickets bleiben.
-        archiviert = [e for e in eintraege if e.get("status") == "archived"]
-        for e in archiviert[:max(1, len(eintraege) - _TICKET_OPEN_MAX + 1)]:
-            eintraege.remove(e)
-    neu = {"id": None, "channel_id": str(kanal.id), "user_id": str(interaction.user.id),
-          "category_id": kategorie.get("id"), "status": "open", "claimed_by": None,
-          "created_at": datetime.now(timezone.utc).isoformat()}
-    eintraege.append(neu)
-    _ensure_ticket_ids(eintraege)
-    _conn_store(conn, "ticket_open", eintraege)
+    neu = _ticket_eintragen(conn, kanal.id, interaction.user.id, kategorie.get("id"))
 
     erwaehnung = " ".join(r.mention for r in support_rollen) or _tt(
         sprache, "*(keine Support-Rolle hinterlegt)*", "*(no support role configured)*")
@@ -15130,7 +15136,7 @@ async def ticket_add_member(interaction: discord.Interaction,
     sprache = _ticket_sprache(conn)
     kategorie = next((k for k in _ticket_categories(conn)
                       if int(k.get("id") or 0) == int(eintrag.get("category_id") or 0)), None)
-    support_rollen = _ticket_support_rollen(conn, kategorie) if kategorie else []
+    support_rollen = _ticket_support_rollen(conn, kategorie or eintrag)
     if not isinstance(interaction.user, discord.Member) or \
             not any(r.id in {sr.id for sr in support_rollen} for r in interaction.user.roles):
         return await interaction.response.send_message(_tt(
@@ -15161,7 +15167,7 @@ async def ticket_remove_member(interaction: discord.Interaction,
     sprache = _ticket_sprache(conn)
     kategorie = next((k for k in _ticket_categories(conn)
                       if int(k.get("id") or 0) == int(eintrag.get("category_id") or 0)), None)
-    support_rollen = _ticket_support_rollen(conn, kategorie) if kategorie else []
+    support_rollen = _ticket_support_rollen(conn, kategorie or eintrag)
     if not isinstance(interaction.user, discord.Member) or \
             not any(r.id in {sr.id for sr in support_rollen} for r in interaction.user.roles):
         return await interaction.response.send_message(_tt(
@@ -33134,6 +33140,16 @@ class EconomyDB:
                 id INTEGER PRIMARY KEY AUTOINCREMENT, service_id TEXT NOT NULL, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
                 user_name TEXT, spieler TEXT NOT NULL, grund TEXT NOT NULL, text TEXT NOT NULL, kontext TEXT NOT NULL, ts REAL NOT NULL,
                 status TEXT NOT NULL DEFAULT 'offen', bearbeiter TEXT, notiz TEXT)""")
+            # Fallnummer je Server fortlaufend; der Zaehler ueberlebt das Loeschen alter Meldungen, damit keine Nummer doppelt vorkommt.
+            c.execute("CREATE TABLE IF NOT EXISTS fall_zaehler (service_id TEXT PRIMARY KEY, letzte INTEGER NOT NULL)")
+            da = {r["name"] for r in c.execute("PRAGMA table_info(meldungen)")}
+            for spalte, art in (("fall", "INTEGER"), ("bis", "REAL"), ("entschieden", "REAL"), ("versteckt", "INTEGER NOT NULL DEFAULT 0"),
+                                ("ticket_channel", "INTEGER"), ("nachtrag_ts", "REAL"), ("dateien", "INTEGER NOT NULL DEFAULT 0")):
+                if spalte not in da:
+                    c.execute(f"ALTER TABLE meldungen ADD COLUMN {spalte} {art}")
+            for r in c.execute("SELECT id, service_id FROM meldungen WHERE fall IS NULL ORDER BY id").fetchall():
+                c.execute("INSERT INTO fall_zaehler VALUES (?,1) ON CONFLICT(service_id) DO UPDATE SET letzte=letzte+1", (r["service_id"],))
+                c.execute("UPDATE meldungen SET fall=(SELECT letzte FROM fall_zaehler WHERE service_id=?) WHERE id=?", (r["service_id"], r["id"]))
             c.execute("""CREATE TABLE IF NOT EXISTS spieler_einstellungen (
                 user_id   INTEGER PRIMARY KEY,
                 liefer_dm INTEGER NOT NULL DEFAULT 1)""")
@@ -34263,7 +34279,7 @@ class EconomyDB:
     def community_setzen(self, tabelle: str, id_: int, nur_status: Optional[str] = None, **werte: Any) -> bool:
         """Spalten setzen; mit ``nur_status`` nur, wenn die Zeile noch in diesem Status ist (True = hat geklappt)."""
         if tabelle not in ("turniere", "abstimmungen", "meldungen") or not set(werte) <= {
-                "status", "message_id", "sieger", "bearbeiter", "notiz", "ende"}:
+                "status", "message_id", "sieger", "bearbeiter", "notiz", "ende", "bis", "entschieden", "versteckt", "ticket_channel", "nachtrag_ts", "dateien"}:
             raise ValueError(tabelle)
         with self._lock:
             cur = self._conn.execute(f"UPDATE {tabelle} SET {', '.join(k + '=?' for k in werte)} WHERE id=?" + (" AND status=?" if nur_status else ""),
@@ -34375,11 +34391,39 @@ class EconomyDB:
             if self._conn.execute("SELECT COUNT(*) AS n FROM meldungen WHERE service_id=? AND user_id=? AND ts>=?",
                                   (str(service_id), user_id, jetzt - 86400)).fetchone()["n"] >= hoechstens:
                 return None
-            cur = self._conn.execute("INSERT INTO meldungen (service_id, guild_id, user_id, user_name, spieler, grund, text, kontext, ts) VALUES (?,?,?,?,?,?,?,?,?)",
-                                     (str(service_id), guild_id, user_id, user_name[:80], spieler, grund, text, json.dumps(kontext), jetzt))
+            self._conn.execute("INSERT INTO fall_zaehler VALUES (?,1) ON CONFLICT(service_id) DO UPDATE SET letzte=letzte+1", (str(service_id),))
+            cur = self._conn.execute("INSERT INTO meldungen (service_id, guild_id, user_id, user_name, spieler, grund, text, kontext, ts, fall) VALUES "
+                                     "(?,?,?,?,?,?,?,?,?,(SELECT letzte FROM fall_zaehler WHERE service_id=?))",
+                                     (str(service_id), guild_id, user_id, user_name[:80], spieler, grund, text, json.dumps(kontext), jetzt, str(service_id)))
             self._conn.execute("DELETE FROM meldungen WHERE service_id=? AND ts<?", (str(service_id), jetzt - 180 * 86400))
             self._conn.commit()
             return int(cur.lastrowid)
+
+    def meldungen_von(self, service_id: str, guild_id: int, user_id: int, limit: int = 50) -> List[Dict[str, Any]]:
+        """Die eigenen Meldungen eines Spielers, ohne die er aus seiner Liste geloescht hat."""
+        with self._lock:
+            return [dict(r) for r in self._conn.execute("SELECT * FROM meldungen WHERE service_id=? AND guild_id=? AND user_id=? AND versteckt=0 "
+                                                        "ORDER BY id DESC LIMIT ?", (str(service_id), guild_id, user_id, limit)).fetchall()]
+
+    def meldungen_zum_spieler(self, service_id: str, guild_id: int, spieler: str, status: Tuple[str, ...]) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(
+                f"SELECT * FROM meldungen WHERE service_id=? AND guild_id=? AND spieler=? COLLATE NOCASE AND status IN ({','.join('?' * len(status))})",
+                (str(service_id), guild_id, spieler, *status)).fetchall()]
+
+    def meldung_loeschen(self, id_: int) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM meldungen WHERE id=?", (int(id_),))
+            self._conn.commit()
+
+    def spieler_stand(self, guild_id: int, service_id: str, name: str, seit: float) -> Dict[str, Any]:
+        """Letzter Login und Spielminuten seit ``seit`` (ganze Tage, UTC)."""
+        with self._lock:
+            r = self._conn.execute("SELECT last_login FROM player_roster WHERE guild_id=? AND service_id=? AND ingame_name=? COLLATE NOCASE",
+                                   (guild_id, str(service_id), name)).fetchone()
+            z = self._conn.execute("SELECT COALESCE(SUM(seconds),0) AS s FROM playtime_days WHERE guild_id=? AND service_id=? AND ingame_name=? COLLATE NOCASE AND day>=?",
+                                   (guild_id, str(service_id), name, time.strftime("%Y-%m-%d", time.gmtime(seit)))).fetchone()
+        return {"login": float(r["last_login"]) if r and r["last_login"] else None, "minuten": int(z["s"]) // 60}
 
     def kills_von(self, service_id: str, name: str, seit: float, limit: int = 10) -> List[Dict[str, Any]]:
         with self._lock:
@@ -34387,6 +34431,13 @@ class EconomyDB:
                 "SELECT created_at AS ts, killer_name AS killer, victim_name AS opfer, weapon AS waffe, distance AS weite, ort FROM kills "
                 "WHERE service_id=? AND created_at>=? AND (killer_name=? COLLATE NOCASE OR victim_name=? COLLATE NOCASE) ORDER BY created_at DESC LIMIT ?",
                 (str(service_id), seit, name, name, limit)).fetchall()]
+
+    def roster_schreibweise(self, guild_id: int, service_id: str, name: str) -> Optional[str]:
+        """Der Name so, wie ihn der Server kennt (Gross-/Kleinschreibung) - oder None, wenn er dort nie war."""
+        with self._lock:
+            r = self._conn.execute("SELECT ingame_name FROM player_roster WHERE guild_id=? AND service_id=? AND ingame_name=? COLLATE NOCASE",
+                                   (guild_id, str(service_id), name)).fetchone()
+        return str(r["ingame_name"]) if r else None
 
     def roster_namen(self, guild_id: int, service_id: str, suche: str, limit: int = 8) -> List[str]:
         muster = "%" + re.sub(r"([%_\\])", r"\\\1", suche) + "%"
@@ -62255,8 +62306,11 @@ async def api_community(request: web.Request) -> web.Response:
         "turniere": [await _dash_run(_turnier_view, conn, t, jetzt, en) for t in turniere],
         "auktionen": [_auktion_view(conn, a) for a in db.community_zeilen("auktionen", sid, gid, limit=20)],
         "abstimmungen": [_abstimmung_dict(a) for a in db.community_zeilen("abstimmungen", sid, gid, limit=20)],
-        "meldungen": [{**{k: m[k] for k in ("id", "user_name", "spieler", "grund", "text", "ts", "status", "bearbeiter", "notiz")}, "user_id": str(m["user_id"]),
-                       "kontext": kontext(m)} for m in db.community_zeilen("meldungen", sid, gid, limit=100)],
+        "melde_kategorie": _ticket_sicht(sid, gid).get("melde_kategorie"), "ticket_kategorien": [
+            {"id": k.get("id"), "label": str(k.get("label") or "")} for k in _ticket_categories(_ticket_sicht(sid, gid))],
+        "meldungen": [{**{k: m[k] for k in ("id", "fall", "user_name", "spieler", "grund", "text", "ts", "status", "bis", "entschieden", "bearbeiter", "notiz")},
+                       "user_id": str(m["user_id"]), "ticket_url": f"https://discord.com/channels/{gid}/{m['ticket_channel']}" if _melde_ticket_kanal(m, gid) else None,
+                       "kontext": kontext(m)} for m in db.community_zeilen("meldungen", sid, gid, limit=300)],
         "orte": _aufgaben_orte(_aktuelle_karte(conn)), "waffen": list(dict.fromkeys(db.kill_waffen(sid) + list(_AUFGABEN_WAFFEN))),
         "karten": [{"key": k, "name": _karten_anzeige(k)} for k in _KARTEN_AUSWAHL], "karte": _canonical_map_name(_aktuelle_karte(conn)),
         "kartenplan": _karten_plan_aktiv(conn),
@@ -62371,17 +62425,198 @@ async def api_community_beenden(request: web.Request) -> web.Response:
 
 
 async def api_community_meldung(request: web.Request) -> web.Response:
+    """Entscheidung zu einer Meldung: Status setzen, bannen (dauerhaft oder auf Zeit) oder einen Bann aufheben."""
     conn, gid, denied = await _com_zugang(request, "edit", "community.meldung")
     if denied is not None:
         return denied
-    data, id_ = await body(request), int(request.match_info["id"])
+    data, id_, jetzt = await body(request), int(request.match_info["id"]), time.time()
     status, notiz = data.get("status"), re.sub(r"\s+", " ", str(data.get("notiz") or "")).strip()[:500]
-    if status not in ("offen", "erledigt"):
+    if status not in ("offen", "beobachtung", "gebannt", "temp_ban", "keine_aktion", "entbannen"):
         return err("Ungültige Angabe.")
-    if db.community_zeile("meldungen", id_, conn.service_id, gid) is None:
+    m = db.community_zeile("meldungen", id_, conn.service_id, gid)
+    if m is None or m["status"] == "zurueckgezogen":
         return err("Schon beendet oder nicht gefunden.", 404)
-    db.community_setzen("meldungen", id_, status=status, notiz=notiz, bearbeiter=_audit_actor(_sess_get(request))[:100])
+    gesperrt = m["status"] == "gebannt" or m["status"] == "temp_ban" and float(m["bis"] or 0) > jetzt
+    von, bis, betroffen = _audit_actor(_sess_get(request))[:100], None, [m]
+    if status in ("gebannt", "temp_ban", "entbannen"):
+        denied = await _dash_gate(request, conn, "bans", "delete" if status == "entbannen" else "create")
+        if denied is not None:
+            return denied
+    if status in ("gebannt", "temp_ban"):
+        if status == "temp_ban":
+            if not _com_ganz(data.get("stunden"), 1, 8760):
+                return err("Die Dauer muss zwischen 1 Stunde und 365 Tagen liegen.")
+            bis = jetzt + data["stunden"] * 3600
+        fehler = await _melde_bannen(conn, m, bis, von)
+        if fehler is not None:
+            return fehler
+        # Der Bann gilt dem Spieler, also sind auch die anderen offenen Meldungen zu ihm erledigt.
+        betroffen += [x for x in db.meldungen_zum_spieler(conn.service_id, gid, m["spieler"], ("offen", "beobachtung")) if x["id"] != id_]
+    elif status == "entbannen":
+        if not gesperrt:
+            return err("Zu dieser Meldung gibt es keinen aktiven Bann.", 409)
+        _weg, _nicht, fehlertext = await _ban_namen_entfernen(conn, [m["spieler"]], von=von, grund=f"Fall {m['fall']}")
+        if fehlertext:
+            return err(fehlertext, 502)
+        status = "keine_aktion"
+        betroffen += [x for x in db.meldungen_zum_spieler(conn.service_id, gid, m["spieler"], ("gebannt", "temp_ban")) if x["id"] != id_]
+    elif gesperrt:
+        return err("Hebe zuerst den Bann auf.", 409)
+    for x in betroffen:
+        db.community_setzen("meldungen", x["id"], status=status, bis=bis, bearbeiter=von, entschieden=None if status == "offen" else jetzt,
+                            **({"notiz": notiz} if x is m else {}))
+        if status != "offen" and x["status"] != status:
+            _hintergrund(_melde_nachricht(conn, {**x, "status": status, "bis": bis}))
+    _audit_add("dashboard", _audit_actor(_sess_get(request)), "Meldung bearbeitet", f"Fall {m['fall']} · {m['spieler']} · {status} · {conn.name}")
+    return ok({"betroffen": len(betroffen)})
+
+
+async def api_community_meldung_loeschen(request: web.Request) -> web.Response:
+    """Eine abgeschlossene Meldung endgueltig loeschen."""
+    conn, gid, denied = await _com_zugang(request, "delete", "community.meldung")
+    if denied is not None:
+        return denied
+    m = db.community_zeile("meldungen", int(request.match_info["id"]), conn.service_id, gid)
+    if m is None:
+        return err("Schon beendet oder nicht gefunden.", 404)
+    if m["status"] in ("offen", "beobachtung"):
+        return err("Diese Meldung ist noch offen. Entscheide zuerst darüber.", 409)
+    db.meldung_loeschen(m["id"])
     return ok()
+
+
+async def api_community_melde_kategorie(request: web.Request) -> web.Response:
+    """In welcher Ticket-Kategorie Faelle landen (deren Support-Rollen sehen sie)."""
+    conn, gid, denied = await _com_zugang(request, "edit", "community.melde_kategorie")
+    if denied is None:
+        denied = await _dash_gate(request, conn, "discord_mgmt", "edit")
+    if denied is not None:
+        return denied
+    sicht, wert = _ticket_sicht(conn.service_id, gid), (await body(request)).get("kategorie")
+    if wert is not None and not any(str(k.get("id")) == str(wert) for k in _ticket_categories(sicht)):
+        return err("Diese Ticket-Kategorie gibt es nicht (mehr).")
+    _conn_store(sicht, "melde_kategorie", int(wert) if wert is not None else None)
+    return ok()
+
+
+# ── Spieler-Meldungen: gemeinsame Helfer ──
+_MELDE_STATUS_TEXT: Dict[str, Tuple[str, str]] = {
+    "offen": ("Offen", "Open"), "beobachtung": ("Unter Beobachtung", "Under observation"), "gebannt": ("Gebannt", "Banned"),
+    "temp_ban": ("Temporär gebannt", "Temporarily banned"), "keine_aktion": ("Keine Aktion", "No action"), "erledigt": ("Erledigt", "Done"),
+    "zurueckgezogen": ("Zurückgezogen", "Withdrawn")}
+_MELDE_ENTSCHIEDEN = ("beobachtung", "gebannt", "temp_ban", "keine_aktion", "erledigt")
+_MELDE_GRUND_TEXT: Dict[str, Tuple[str, str]] = {
+    "cheating": ("Cheating", "Cheating"), "combatlog": ("Combat-Log", "Combat logging"), "beleidigung": ("Beleidigung", "Insults"),
+    "bug": ("Bug ausgenutzt", "Exploiting"), "sonstiges": ("Sonstiges", "Other")}
+_MELDE_MAX_DATEIEN = 10
+_MELDE_LAEUFT: Set[int] = set()                                 # Meldungen, zu denen gerade ein Ticket entsteht
+
+
+async def _melde_bannen(conn: ServerConnection, m: Dict[str, Any], bis: Optional[float], von: str) -> Optional[web.Response]:
+    """Den gemeldeten Spieler bannen. Steht er schon auf der Liste, wird nur die Dauer angepasst."""
+    if conn.api is None:
+        return err("Nitrado ist für diesen Server nicht verbunden.", 409)
+    grund = f"Fall {m['fall']}: {_MELDE_GRUND_TEXT[m['grund']][0]}"
+    _hinzu, schon, fehler = await _ban_namen_hinzufuegen(conn, [m["spieler"]], grund, von, expires_at=bis)
+    if fehler:
+        return err(fehler, 502)
+    if schon:
+        eimer = _bans_of(conn)
+        eintrag = next((v for k, v in eimer.items() if k.lower() == m["spieler"].lower() and isinstance(v, dict)), None)
+        if bis is not None and (eintrag is None or not eintrag.get("expires_at")):
+            return err("Dieser Spieler ist schon dauerhaft gebannt.", 409)
+        if eintrag is not None:
+            if bis is None:
+                eintrag.pop("expires_at", None)
+            else:
+                eintrag["expires_at"] = float(bis)
+            cfg.save_bans()
+    return None
+
+
+async def _melde_nachricht(conn: ServerConnection, m: Dict[str, Any]) -> None:
+    """Dem Melder sagen, was aus seiner Meldung geworden ist."""
+    en = _dm_englisch(m["user_id"], conn)
+    text = _MELDE_STATUS_TEXT[m["status"]][en] + (f" · <t:{int(m['bis'])}:R>" if m.get("bis") else "")
+    e = discord.Embed(title=f"📣 Case {m['fall']}: update" if en else f"📣 Fall {m['fall']}: Neuigkeiten", color=0xE67E22, description=(
+        f"Your report about **{discord.utils.escape_markdown(m['spieler'])}** on **{conn.name}**\nStatus: **{text}**\n\n"
+        "Want to add details, screenshots or a video? Open “Report a player” in the player area." if en else
+        f"Deine Meldung zu **{discord.utils.escape_markdown(m['spieler'])}** auf **{conn.name}**\nStatus: **{text}**\n\n"
+        "Möchtest du etwas genauer beschreiben oder Screenshots und Videos nachreichen? Öffne im Spielerbereich „Spieler melden“."))
+    await _spieler_dm(int(m["user_id"]), e)
+
+
+def _melde_stand(conn: ServerConnection, gid: int, spieler: str, jetzt: float) -> Dict[str, Any]:
+    """Letzter bekannter Stand des gemeldeten Spielers: online?, zuletzt gesehen, Spielzeit der letzten 3 Tage, schon gebannt?"""
+    positionen = (getattr(conn.parser, "player_positions", None) or {}) if conn.parser is not None else {}
+    info = next((v for k, v in positionen.items() if str(k).lower() == spieler.lower() and isinstance(v, dict)), {})
+    try:
+        gesehen = datetime.fromisoformat(str(info.get("last_seen"))).timestamp()
+    except (TypeError, ValueError):
+        gesehen = None
+    stand = db.spieler_stand(gid, conn.service_id, spieler, jetzt - 2 * 86400)
+    bann = next((v for k, v in _bans_of(conn).items() if k.lower() == spieler.lower() and isinstance(v, dict)), None)
+    zuletzt = max((t for t in (gesehen, stand["login"]) if t), default=None)
+    return {"online": spieler.lower() in {n.lower() for n in _online_spieler_namen(positionen)}, "gesehen": zuletzt, "minuten": stand["minuten"],
+            "gebannt": bann is not None, "position": info.get("position") if zuletzt and jetzt - zuletzt < 3 * 86400 else None}
+
+
+def _melde_kategorien(sicht: Any) -> Tuple[Optional[Dict[str, Any]], List["discord.Role"]]:
+    """(Ticket-Kategorie, Rollen), die einen Fall sehen. Ohne passende Kategorie: Rollen mit Community-Recht im Dashboard,
+    sonst die Verwalter-Rollen des Discord-Servers."""
+    alle, wahl = _ticket_categories(sicht), sicht.get("melde_kategorie")
+    k = next((x for x in alle if wahl is not None and str(x.get("id")) == str(wahl)), None) or next(
+        (x for x in alle if re.search(r"meld|report|cheat", str(x.get("label") or ""), re.I)), None) or (alle[0] if alle else None)
+    rollen = _ticket_support_rollen(sicht, k) if k else []
+    if rollen:
+        return k, rollen
+    guild = bot.get_guild(int(sicht.guild_id))
+    berechtigt = {key[5:] for key, r in _dash_perms_of(sicht).items() if key.startswith("role:") and isinstance(r, dict) and "edit" in (r.get("community") or [])}
+    rollen = [r for r in guild.roles if str(r.id) in berechtigt]
+    if not rollen:
+        rollen = [r for r in guild.roles if not r.is_default() and not getattr(r, "managed", False)
+                  and (r.permissions.administrator or r.permissions.manage_guild)][:5]
+    return None, rollen
+
+
+async def _melde_ticket(conn: ServerConnection, gid: int, uid: int, m: Dict[str, Any]) -> Tuple[Any, Optional[Tuple[str, str]]]:
+    """Privaten Ticket-Kanal zu einem Fall anlegen: (Kanal, None) oder (None, Fehler deutsch/englisch)."""
+    guild, sicht = bot.get_guild(gid), _ticket_sicht(conn.service_id, gid)
+    member = await _member_von(guild, uid) if guild is not None else None
+    if guild is None or member is None or sicht is None:
+        return None, ("Der Discord-Server ist gerade nicht erreichbar.", "The Discord server cannot be reached right now.")
+    kategorie, rollen = _melde_kategorien(sicht)
+    sehen = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True, attach_files=True)
+    rechte = {guild.default_role: discord.PermissionOverwrite(view_channel=False), member: sehen, **{r: sehen for r in rollen},
+              guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True, read_message_history=True, attach_files=True)}
+    try:
+        kanal = await guild.create_text_channel(f"fall-{int(m['fall']):04d}-{_ort_kanalname(m['spieler'])}"[:100], overwrites=rechte,
+                                                reason=f"Spieler-Meldung Fall {m['fall']}")
+    except discord.Forbidden:
+        return None, ("Dem Bot fehlt auf dem Discord-Server das Recht „Kanäle verwalten“. Sag bitte dem Team Bescheid.",
+                      "The bot lacks the “Manage Channels” permission on the Discord server. Please tell the team.")
+    except discord.HTTPException as e:
+        return None, (f"Discord konnte das Ticket nicht anlegen (Fehler {getattr(e, 'status', '?')}).", f"Discord could not create the ticket (error {getattr(e, 'status', '?')}).")
+    ticket = _ticket_eintragen(sicht, kanal.id, uid, kategorie.get("id") if kategorie else None, fall=m["fall"], ki_aus=True, role_ids=[str(r.id) for r in rollen])
+    db.community_setzen("meldungen", m["id"], ticket_channel=int(kanal.id))
+    sp, esc = _ticket_sprache(sicht), lambda v: discord.utils.escape_mentions(discord.utils.escape_markdown(str(v)))
+    e = discord.Embed(title=_tt(sp, f"📣 Fall {m['fall']} – {m['spieler']}", f"📣 Case {m['fall']} – {m['spieler']}")[:250], color=0xE67E22, description=esc(m["text"])[:3000])
+    e.add_field(name=_tt(sp, "Grund", "Reason"), value=_tt(sp, *_MELDE_GRUND_TEXT[m["grund"]]), inline=True)
+    e.add_field(name="Status", value=_tt(sp, *_MELDE_STATUS_TEXT[m["status"]]), inline=True)
+    e.add_field(name=_tt(sp, "Gemeldet", "Reported"), value=f"<@{uid}> · <t:{int(m['ts'])}:f>", inline=False)
+    # Kills und Position bewusst nicht: der Melder liest hier mit.
+    e.set_footer(text=_tt(sp, "Kills und letzter Stand stehen im Dashboard unter Community → Meldungen.", "Kills and last known state are in the dashboard under Community → Reports."))
+    try:
+        await kanal.send(content=" ".join(r.mention for r in rollen) or None, embed=_mit_symbolen(e), view=TicketChannelView(conn.service_id, ticket["id"], gid),
+                         allowed_mentions=discord.AllowedMentions(everyone=False, users=True, roles=True))
+    except Exception as ex:  # noqa: BLE001 - der Kanal steht, die Nachricht ist nur Beiwerk
+        log.warning(f"[MELDUNG] Begrüßung im Ticket zu Fall {m['fall']}: {type(ex).__name__}")
+    return kanal, None
+
+
+def _melde_ticket_kanal(m: Dict[str, Any], gid: int) -> Any:
+    guild = bot.get_guild(gid) if m.get("ticket_channel") and bot is not None else None
+    return guild.get_channel(int(m["ticket_channel"])) if guild is not None else None
 
 
 # ── Spielerbereich ──
@@ -62473,14 +62708,187 @@ async def api_me_abstimmungen(request: web.Request) -> web.Response:
 
 
 async def api_me_spielernamen(request: web.Request) -> web.Response:
+    """Bekannte Spieler zum Auswaehlen: passend zur Eingabe, ohne Eingabe die zuletzt gesehenen."""
     ctx, denied = await _spieler_ctx(request)
     if denied is not None:
         return denied
-    denied = _dash_rate_limited(request, "me.spielernamen", 1)
+    denied = _dash_rate_limited(request, "me.spielernamen", 0.2)
     if denied is not None:
         return denied
     q = str(request.query.get("q") or "").strip()[:64]
-    return ok({"namen": await _dash_run(db.roster_namen, ctx["gid"], ctx["conn"].service_id, q) if len(q) >= 3 else []})
+    return ok({"namen": await _dash_run(db.roster_namen, ctx["gid"], ctx["conn"].service_id, q)})
+
+
+def _meldung_view(m: Dict[str, Any], gid: int) -> Dict[str, Any]:
+    """Was der Melder von seiner Meldung sieht - ohne Team-Notiz, Bearbeiter, Kills und Position."""
+    ticket = _melde_ticket_kanal(m, gid) is not None
+    return {**{k: m[k] for k in ("id", "fall", "spieler", "grund", "text", "ts", "status", "bis", "entschieden", "dateien")},
+            "ticket_url": f"https://discord.com/channels/{gid}/{m['ticket_channel']}" if ticket else None,
+            "zurueck": m["status"] in ("offen", "beobachtung"), "nachreichen": m["status"] in _MELDE_ENTSCHIEDEN,
+            "loeschen": m["status"] not in ("offen", "beobachtung")}
+
+
+async def api_me_meldungen(request: web.Request) -> web.Response:
+    ctx, denied = await _spieler_ctx(request)
+    if denied is not None:
+        return denied
+    guild = bot.get_guild(ctx["gid"])
+    return ok({"meldungen": [_meldung_view(m, ctx["gid"]) for m in db.meldungen_von(ctx["conn"].service_id, ctx["gid"], ctx["uid"])],
+               "datei_max": _melde_datei_max(guild), "dateien_max": _MELDE_MAX_DATEIEN})
+
+
+async def _eigene_meldung(request: web.Request, takt: str, sekunden: float) -> Tuple[Dict[str, Any], Dict[str, Any], Optional[web.Response]]:
+    """(Kontext, Meldung, Fehler) - nur die eigene Meldung auf dem gewaehlten Server."""
+    ctx, denied = await _spieler_ctx(request)
+    if denied is None:
+        denied = _dash_rate_limited(request, takt, sekunden)
+    if denied is not None:
+        return {}, {}, denied
+    m = db.community_zeile("meldungen", int(request.match_info["id"]), ctx["conn"].service_id, ctx["gid"])
+    if m is None or int(m["user_id"]) != ctx["uid"] or m["versteckt"]:
+        return {}, {}, err("Diese Meldung gibt es nicht (mehr)." if not ctx["en"] else "This report no longer exists.", 404)
+    return ctx, m, None
+
+
+async def post_me_meldung_zurueck(request: web.Request) -> web.Response:
+    ctx, m, denied = await _eigene_meldung(request, "me.meldung.zurueck", 1)
+    if denied is not None:
+        return denied
+    if not any(db.community_setzen("meldungen", m["id"], nur_status=s, status="zurueckgezogen", entschieden=time.time()) for s in ("offen", "beobachtung")):
+        return err("Über diese Meldung wurde schon entschieden." if not ctx["en"] else "This report has already been decided.", 409)
+    return ok()
+
+
+async def delete_me_meldung(request: web.Request) -> web.Response:
+    """Nur aus der eigenen Liste: das Team behaelt die Meldung, bis es sie selbst loescht oder die 180 Tage um sind."""
+    ctx, m, denied = await _eigene_meldung(request, "me.meldung.loeschen", 0.5)
+    if denied is not None:
+        return denied
+    if m["status"] in ("offen", "beobachtung"):
+        return err("Ziehe die Meldung zuerst zurück." if not ctx["en"] else "Withdraw the report first.", 409)
+    db.community_setzen("meldungen", m["id"], versteckt=1)
+    return ok()
+
+
+async def post_me_meldung_nachtrag(request: web.Request) -> web.Response:
+    """Genauere Beschreibung zu einem entschiedenen Fall. Beim ersten Mal entsteht dafuer ein Ticket mit der Fallnummer."""
+    ctx, m, denied = await _eigene_meldung(request, "me.meldung.nachtrag", 3)
+    if denied is not None:
+        return denied
+    data = await body(request)
+    conn, gid, uid, en, jetzt = ctx["conn"], ctx["gid"], ctx["uid"], _spieler_en(request, ctx["sess"], data), time.time()
+    text = re.sub(r"[\x00-\x09\x0b-\x1f]", "", str(data.get("text") or "")).strip()
+    link = str(data.get("link") or "").strip()
+    if m["status"] not in _MELDE_ENTSCHIEDEN:
+        return err("Das geht, sobald das Team die Meldung angeschaut hat." if not en else "You can do this once the team has looked at the report.", 409)
+    kanal = _melde_ticket_kanal(m, gid)
+    if len(text) > 1500 or kanal is None and len(text) < 10:
+        return err("Beschreibe die Situation in 10 bis 1500 Zeichen." if not en else "Describe the situation in 10 to 1500 characters.")
+    if link and not re.fullmatch(r"https://[\w.-]+\.[a-z]{2,}(?:/[^\s<>\"]*)?", link, re.I) or len(link) > 300:
+        return err("Der Link muss mit https:// beginnen." if not en else "The link must start with https://.")
+    if m["id"] in _MELDE_LAEUFT:
+        return err("Das Ticket wird gerade erstellt." if not en else "The ticket is being created.", 409)
+    if kanal is None and m["ticket_channel"] and jetzt - float(m["nachtrag_ts"] or 0) < 3600:
+        return err("Das Ticket wurde geschlossen. Ein neues geht erst nach einer Stunde." if not en else "The ticket was closed. You can open a new one after an hour.", 429)
+    if kanal is None:
+        _MELDE_LAEUFT.add(m["id"])
+        try:
+            kanal, fehler = await _melde_ticket(conn, gid, uid, m)
+        finally:
+            _MELDE_LAEUFT.discard(m["id"])
+        if fehler is not None:
+            return err(fehler[en], 502)
+    db.community_setzen("meldungen", m["id"], nachtrag_ts=jetzt)
+    if text or link:
+        sp = _ticket_sprache(_ticket_sicht(conn.service_id, gid))
+        e = discord.Embed(title=_tt(sp, f"Nachtrag zu Fall {m['fall']}", f"More details on case {m['fall']}"), color=0x3498DB,
+                          description=discord.utils.escape_mentions(discord.utils.escape_markdown(text))[:4000] or None)
+        if link:
+            e.add_field(name="Link", value=link, inline=False)
+        e.set_author(name=str(ctx["name"])[:200])
+        try:
+            await kanal.send(embed=_mit_symbolen(e))
+        except Exception as ex:  # noqa: BLE001
+            log.warning(f"[MELDUNG] Nachtrag zu Fall {m['fall']}: {type(ex).__name__}")
+            return err("Discord hat den Nachtrag nicht angenommen. Bitte versuche es noch einmal." if not en else "Discord did not accept the details. Please try again.", 502)
+    return ok(_meldung_view(db.community_zeile("meldungen", m["id"], conn.service_id, gid), gid))
+
+
+def _melde_datei_max(guild: Any) -> int:
+    """Was der Bot auf diesem Discord-Server hochladen darf (haengt von dessen Boost-Stufe ab), hoechstens 100 MB."""
+    return min(int(getattr(guild, "filesize_limit", 0) or 10 * 1024 * 1024), 100 * 1024 * 1024)
+
+
+def _melde_dateiart(kopf: bytes) -> Optional[str]:
+    """Endung nach den ersten Bytes - der Dateiname allein sagt nichts. None = kein erlaubtes Bild oder Video."""
+    if kopf.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if kopf.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if kopf[:4] == b"RIFF" and kopf[8:12] == b"WEBP":
+        return "webp"
+    if kopf[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if kopf[4:8] == b"ftyp":
+        return None if kopf[8:12] in (b"heic", b"heix", b"mif1", b"avif", b"msf1") else "mov" if kopf[8:12] == b"qt  " else "mp4"
+    if kopf.startswith(b"\x1aE\xdf\xa3"):
+        return "webm"
+    return None
+
+
+_MELDE_UPLOADS = asyncio.Semaphore(2)                           # gleichzeitig: grosse Videos sollen den Bot nicht ausbremsen
+
+
+async def post_me_meldung_datei(request: web.Request) -> web.Response:
+    """Ein Bild oder Video (Formularfeld „datei“) ins Ticket des Falls weiterreichen. Der Bot behaelt nichts davon."""
+    ctx, m, denied = await _eigene_meldung(request, "me.meldung.datei", 0.5)
+    if denied is not None:
+        return denied
+    gid, en, kanal = ctx["gid"], ctx["en"], _melde_ticket_kanal(m, ctx["gid"])
+    if kanal is None or m["status"] not in _MELDE_ENTSCHIEDEN:
+        return err("Beschreibe zuerst die Situation, dann entsteht das Ticket." if not en else "Describe the situation first, then the ticket is created.", 409)
+    if int(m["dateien"] or 0) >= _MELDE_MAX_DATEIEN:
+        return err(f"Höchstens {_MELDE_MAX_DATEIEN} Dateien je Fall. Weitere kannst du direkt im Ticket posten." if not en
+                   else f"At most {_MELDE_MAX_DATEIEN} files per case. You can post more directly in the ticket.", 409)
+    grenze = _melde_datei_max(bot.get_guild(gid))
+    zu_gross = err(f"Die Datei ist zu groß (höchstens {grenze // 1048576} MB). Lade das Video zum Beispiel bei YouTube hoch und schick den Link." if not en
+                   else f"The file is too large ({grenze // 1048576} MB at most). Upload the video to YouTube, for example, and send the link.", 413)
+    if (request.content_length or 0) > grenze + 65536:
+        return zu_gross
+    if not str(request.content_type).startswith("multipart/"):
+        return err("Ungültige Angabe.")
+    async with _MELDE_UPLOADS:
+        try:
+            async with asyncio.timeout(600):
+                teil = await (await request.multipart()).next()
+                if teil is None or getattr(teil, "name", None) != "datei":
+                    return err("Ungültige Angabe.")
+                with tempfile.TemporaryFile() as f:
+                    groesse, art = 0, None
+                    while stueck := await teil.read_chunk(256 * 1024):
+                        if not groesse:
+                            art = _melde_dateiart(stueck[:16])
+                            if art is None:
+                                return err("Erlaubt sind Bilder (PNG, JPG, WebP, GIF) und Videos (MP4, MOV, WebM)." if not en
+                                           else "Allowed are images (PNG, JPG, WebP, GIF) and videos (MP4, MOV, WebM).", 415)
+                        groesse += len(stueck)
+                        if groesse > grenze:
+                            return zu_gross
+                        await _dash_run(f.write, stueck)
+                    if not groesse:
+                        return err("Die Datei ist leer." if not en else "The file is empty.")
+                    f.seek(0)
+                    nr = int(m["dateien"] or 0) + 1
+                    await kanal.send(content=f"📎 <@{ctx['uid']}>", file=discord.File(f, filename=f"fall-{int(m['fall']):04d}-{nr}.{art}"),
+                                     allowed_mentions=discord.AllowedMentions.none())
+        except (TimeoutError, asyncio.TimeoutError):
+            return err("Das Hochladen hat zu lange gedauert." if not en else "The upload took too long.", 408)
+        except discord.HTTPException as ex:
+            if getattr(ex, "status", 0) == 413:
+                return zu_gross
+            return err("Discord hat die Datei nicht angenommen." if not en else "Discord did not accept the file.", 502)
+    db.community_setzen("meldungen", m["id"], dateien=nr)
+    return ok({"dateien": nr})
 
 
 async def post_me_meldung(request: web.Request) -> web.Response:
@@ -62499,38 +62907,41 @@ async def post_me_meldung(request: web.Request) -> web.Response:
         return err("Bitte einen Grund wählen." if not en else "Please choose a reason.")
     if not 10 <= len(text) <= 1000:
         return err("Beschreibe in 10 bis 1000 Zeichen, was passiert ist." if not en else "Describe what happened in 10 to 1000 characters.")
-    if not spieler or not await _dash_run(db.roster_hat_namen, gid, conn.service_id, spieler):
+    spieler = await _dash_run(db.roster_schreibweise, gid, conn.service_id, spieler)       # gebannt wird spaeter genau dieser Name
+    if not spieler:
         return err("Diesen Spieler hat der Bot auf diesem Server noch nicht gesehen." if not en else "The bot has not seen this player on this server yet.", 404)
-    positionen = (getattr(conn.parser, "player_positions", None) or {}) if conn.parser is not None else {}
-    info = next((v for k, v in positionen.items() if str(k).lower() == spieler.lower() and isinstance(v, dict)), {})
-    privat = _position_privat(conn, spieler)
-    xz = None if privat else _ev_parse_pos(info.get("position"))
-    kontext = {"kills": [{**k, "ort": None} if privat else k for k in await _dash_run(db.kills_von, conn.service_id, spieler, jetzt - 7 * 86400)],
-               "position": {"x": round(xz[0], 1), "z": round(xz[1], 1), "ort": _nearest_location(xz[0], xz[1], _aktuelle_karte(conn)),
-                            "zeit": str(info.get("last_seen") or "")} if xz else None}
+    stand, privat = await _dash_run(_melde_stand, conn, gid, spieler, jetzt), _position_privat(conn, spieler)
+    pos = stand.pop("position")
+    xz = None if privat else _ev_parse_pos(pos)
+    kontext = {"kills": [{**k, "ort": None} if privat else k for k in await _dash_run(db.kills_von, conn.service_id, spieler, jetzt - 3 * 86400, 5)], "stand": stand,
+               "position": {"x": round(xz[0], 1), "z": round(xz[1], 1), "ort": _nearest_location(xz[0], xz[1], _aktuelle_karte(conn))} if xz else None}
     id_ = db.meldung_anlegen(conn.service_id, gid, uid, str(ctx["name"]), spieler, grund, text, kontext, jetzt, _MELDUNGEN_PRO_TAG)
     if id_ is None:
         return err(f"Du kannst höchstens {_MELDUNGEN_PRO_TAG} Meldungen in 24 Stunden schicken." if not en
                    else f"You can send at most {_MELDUNGEN_PRO_TAG} reports in 24 hours.", 429, code="meldungen")
     esc = lambda v: discord.utils.escape_mentions(discord.utils.escape_markdown(str(v)))  # noqa: E731
-    gruende = {"cheating": ("Cheating", "Cheating"), "combatlog": ("Combat-Log", "Combat logging"), "beleidigung": ("Beleidigung", "Insults"),
-               "bug": ("Bug ausgenutzt", "Exploiting"), "sonstiges": ("Sonstiges", "Other")}[grund]
-    e = discord.Embed(title=_ft(conn, "📣 SPIELER GEMELDET", "📣 PLAYER REPORTED"), color=0xE67E22, description=esc(text)[:3000])
+    fall = db.community_zeile("meldungen", id_, conn.service_id, gid)["fall"]
+    gruende = _MELDE_GRUND_TEXT[grund]
+    e = discord.Embed(title=_ft(conn, f"📣 SPIELER GEMELDET · FALL {fall}", f"📣 PLAYER REPORTED · CASE {fall}"), color=0xE67E22, description=esc(text)[:3000])
     e.add_field(name=_ft(conn, "Spieler", "Player"), value=esc(spieler)[:200], inline=True)
     e.add_field(name=_ft(conn, "Grund", "Reason"), value=_ft(conn, *gruende), inline=True)
     e.add_field(name=_ft(conn, "Gemeldet von", "Reported by"), value=f"<@{uid}>", inline=True)
+    e.add_field(name=_ft(conn, "Letzter Stand", "Last known state"), inline=False, value=(
+        _ft(conn, "🟢 Gerade online", "🟢 Online right now") if stand["online"] else _ft(conn, "Zuletzt gesehen ", "Last seen ") + (f"<t:{int(stand['gesehen'])}:R>" if stand["gesehen"] else "–"))
+        + _ft(conn, f" · {stand['minuten'] // 60} Std. {stand['minuten'] % 60} Min. in 3 Tagen", f" · {stand['minuten'] // 60} h {stand['minuten'] % 60} min in 3 days")
+        + (_ft(conn, " · **schon gebannt**", " · **already banned**") if stand["gebannt"] else ""))
     if kontext["position"]:
         p = kontext["position"]
         e.add_field(name=_ft(conn, "Letzte Position", "Last position"), inline=False,
                     value=f"[{p['x']:.0f} / {p['z']:.0f}]({_izurvive_url(p['x'], p['z'], _aktuelle_karte(conn))})" + (f" · {p['ort']}" if p["ort"] else ""))
     if kontext["kills"]:
-        e.add_field(name=_ft(conn, "Letzte Kills", "Latest kills"), inline=False, value="\n".join(
+        e.add_field(name=_ft(conn, "Kills der letzten 3 Tage", "Kills of the last 3 days"), inline=False, value="\n".join(
             f"<t:{int(k['ts'])}:R> {esc(k['killer'])} → {esc(k['opfer'])}" + (f" · {esc(k['waffe'])}" if k["waffe"] else "") for k in kontext["kills"][:5])[:1000])
-    e.set_footer(text=f"#{id_}")
+    e.set_footer(text=_ft(conn, "Entscheiden kannst du im Dashboard unter Community → Meldungen.", "Decide in the dashboard under Community → Reports."))
     # Nur in den eigenen Feed: ohne ihn wiche _post_feed auf „Alles Übrige“ aus, und das kann ein oeffentlicher Channel sein.
     if cfg.feed_settings(gid, "player_report", conn.service_id):
         await _post_feed(gid, "player_report", e, service_id=conn.service_id)
-    return ok({"id": id_})
+    return ok({"id": id_, "fall": fall})
 
 
 # ══════════════════════════════════════════════════════════════
@@ -64163,15 +64574,22 @@ Teams). Rechtsgrundlage: Art. 6 Abs. 1 lit. b DSGVO (vom Spieler gewünschte Fun
 bzw. lit. f DSGVO.</p>
 <p><b>Spieler-Meldungen:</b> Spieler können andere Spieler wegen eines Regelverstoßes
 melden. Gespeichert werden Discord-ID und Name der meldenden Person, der Spielname der
-gemeldeten Person, Grund, Beschreibung und Zeitpunkt, der Bearbeitungsstand mit Notiz und
-Name des Bearbeiters sowie aus den Server-Logs die letzten Kills der gemeldeten Person
-(höchstens zehn aus den letzten sieben Tagen) und ihre letzte bekannte Position. Die
-Position fehlt, wenn der Betreiber den Standort dieser Person ausgeblendet hat. Zugriff
-hat nur das vom Betreiber berechtigte Team; auf Wunsch postet der Bot die Meldung in einen
-vom Betreiber gewählten Kanal. Die gemeldete Person wird vom Dienst nicht automatisch
-benachrichtigt. Eine Meldung löst keine automatischen Folgen aus, darüber entscheidet das
-Team. Meldungen werden nach 180 Tagen gelöscht; in Discord gepostete Nachrichten bleiben
-dort, bis sie jemand löscht. Rechtsgrundlage: Art. 6 Abs. 1 lit. f DSGVO (berechtigtes
+gemeldeten Person, eine Fallnummer, Grund, Beschreibung und Zeitpunkt, der
+Bearbeitungsstand (z. B. gebannt oder keine Aktion) mit Notiz und Name des Bearbeiters
+sowie aus den Server-Logs die Kills mit Beteiligung der gemeldeten Person (höchstens fünf
+aus den letzten drei Tagen), wann sie zuletzt gesehen wurde, ihre Spielzeit der letzten
+drei Tage, ob sie gebannt war und ihre letzte bekannte Position. Die Position fehlt, wenn
+der Betreiber den Standort dieser Person ausgeblendet hat. Zugriff hat nur das vom
+Betreiber berechtigte Team; auf Wunsch postet der Bot die Meldung in einen vom Betreiber
+gewählten Kanal. Die gemeldete Person wird vom Dienst nicht automatisch benachrichtigt.
+Eine Meldung löst keine automatischen Folgen aus, darüber entscheidet das Team; den
+Bearbeitungsstand teilt der Bot der meldenden Person mit, auch per Direktnachricht.
+Reicht die meldende Person etwas nach, legt der Bot in Discord ein privates Ticket an und
+leitet Beschreibung, Links, Bilder und Videos dorthin weiter; hochgeladene Dateien
+speichert der Dienst selbst nicht dauerhaft. Die meldende Person kann eine offene Meldung
+zurückziehen und abgeschlossene aus ihrer Liste entfernen; das Team behält sie bis zur
+Löschung. Meldungen werden nach 180 Tagen gelöscht; in Discord gepostete Nachrichten und
+Dateien bleiben dort, bis sie jemand löscht. Rechtsgrundlage: Art. 6 Abs. 1 lit. f DSGVO (berechtigtes
 Interesse des Betreibers an fairem Spiel und Moderation).</p>
 <h2>9. Gespeicherte Statistiken, Einstellungen und Datenbanken</h2>
 <p>Kill-Statistiken, Spielzeiten, Wirtschafts-/Währungsdaten, Saison- und
@@ -64407,14 +64825,20 @@ this up (e.g. members of the same team). Legal basis: Art. 6(1)(b) GDPR (feature
 requested by the player) or Art. 6(1)(f) GDPR.</p>
 <p><b>Player reports:</b> Players can report other players for breaking the rules. Stored
 are the Discord ID and name of the reporting person, the in-game name of the reported
-person, reason, description and time, the processing status with a note and the name of the
-person handling it, and from the server logs the reported person's latest kills (at most
-ten from the last seven days) and last known position. The position is left out if the
-operator has hidden this person's location. Only the team authorised by the operator has
-access; if the operator wishes, the bot posts the report to a channel of their choice. The
-service does not automatically notify the reported person. A report does not trigger any
-automatic consequences, the team decides. Reports are deleted after 180 days; messages
-posted in Discord remain there until someone deletes them. Legal basis: Art. 6(1)(f) GDPR
+person, a case number, reason, description and time, the processing status (e.g. banned or
+no action) with a note and the name of the person handling it, and from the server logs the
+kills involving the reported person (at most five from the last three days), when they were
+last seen, their playtime of the last three days, whether they were banned and their last
+known position. The position is left out if the operator has hidden this person's location.
+Only the team authorised by the operator has access; if the operator wishes, the bot posts
+the report to a channel of their choice. The service does not automatically notify the
+reported person. A report does not trigger any automatic consequences, the team decides;
+the bot tells the reporting person the processing status, also by direct message. If the
+reporting person adds details, the bot creates a private ticket in Discord and forwards the
+description, links, images and videos there; the service itself does not permanently store
+uploaded files. The reporting person can withdraw an open report and remove closed ones from
+their list; the team keeps them until deletion. Reports are deleted after 180 days; messages
+and files posted in Discord remain there until someone deletes them. Legal basis: Art. 6(1)(f) GDPR
 (legitimate interest of the operator in fair play and moderation).</p>
 <h2>9. Stored statistics, settings and databases</h2>
 <p>Kill statistics, playtimes, economy/currency data, season and tournament results,
@@ -65085,6 +65509,11 @@ def build_app() -> web.Application:
     r.add_post(r"/api/me/abstimmungen/{id:\d{1,15}}", api_me_abstimmungen)
     r.add_get("/api/me/spielernamen", api_me_spielernamen)
     r.add_post("/api/me/meldung", post_me_meldung)
+    r.add_get("/api/me/meldungen", api_me_meldungen)
+    r.add_delete(r"/api/me/meldungen/{id:\d{1,15}}", delete_me_meldung)
+    r.add_post(r"/api/me/meldungen/{id:\d{1,15}}/zurueck", post_me_meldung_zurueck)
+    r.add_post(r"/api/me/meldungen/{id:\d{1,15}}/nachtrag", post_me_meldung_nachtrag)
+    r.add_post(r"/api/me/meldungen/{id:\d{1,15}}/datei", post_me_meldung_datei)
     r.add_post("/api/me/aufgaben/abholen", post_me_aufgaben_abholen)
     r.add_post("/api/me/quote", post_me_quote)
     r.add_get("/api/me/roles", api_me_roles)
@@ -65443,6 +65872,8 @@ def build_app() -> web.Application:
     r.add_post("/api/community/{art:turniere|auktionen|abstimmungen}", api_community_anlegen)
     r.add_delete(r"/api/community/{art:turniere|auktionen|abstimmungen}/{id:\d{1,15}}", api_community_beenden)
     r.add_post(r"/api/community/meldungen/{id:\d{1,15}}", api_community_meldung)
+    r.add_delete(r"/api/community/meldungen/{id:\d{1,15}}", api_community_meldung_loeschen)
+    r.add_post("/api/community/melde-kategorie", api_community_melde_kategorie)
     r.add_get("/api/einrichtung", api_einrichtung)
     r.add_post("/api/einrichtung", post_einrichtung)
     r.add_post("/api/economy/aufgaben", api_economy_aufgaben)
@@ -66091,6 +66522,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "7669dcb4c7cef2b712482e6d94f94e4a3498a23f60d9bc68d046728b9b420267",
     ),
     "styles.css": (
+        "a1b907812d97cab5559538d9ac817b2d3b1780bcfa92c583d0bbee15f5e42c21",
         "e063140daa349c3b36638da7659819722cd8c5d2effc2000256c626c542af89a",
         "b4382ad8da28f14ec7d1d01a6d6cf78dfe35191dfdc130254b4718e6f2583b14",
         "a8d048a21111652396f006fb58ced63b98c881342c78b12620419d6f1d670fe8",
@@ -66161,6 +66593,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "3e8f3446b769d3d35f95bf691ffdf82beebbaff95872170c285fb2869780f93f",
     ),
     "app.js": (
+        "db780a10f183b0cf886e6a128a039f94d30a18744b391af79dc58cc0abe3c537",
         "c9335055b10b3b759b4941b8a9d16ebf12a21d74c8d728e71bc0ab772664ad15",
         "06b1a4b8c8157bdf1defa11de521d0428c162fa4493f919bfa1cbe7541be3905",
         "8b04c20a915c853d91016f6c6f9421c0a63a36c1e632bb3404ad4bbc97f689c5",

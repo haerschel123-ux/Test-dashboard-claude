@@ -344,22 +344,22 @@ def test_meldung_mit_kontext_nur_fuers_team(com, monkeypatch):
     com["a"].parser = NS(player_positions={"Rabe": {"position": "6600.0, 11200.0, 200.0", "last_seen": "x"}})
     kill("Rabe", "Falke")
     st, d = melden(com)
-    assert st == 200 and d["data"] == {"id": 1} and com["feed"] == []                        # ohne eigenen Feed wird nichts gepostet
+    assert st == 200 and d["data"] == {"id": 1, "fall": 1} and com["feed"] == []                        # ohne eigenen Feed wird nichts gepostet
     monkeypatch.setattr(bot.cfg, "feed_settings", lambda *a: {"enabled": True})
     melden(com)
     (key, e), = com["feed"]
     assert key == "player_report" and "Brena" in text(e) and "Rabe → Falke" in text(e) and "@everyone" not in text(e) and "**Wände**" not in text(e)
     m = api("GET", "/api/community", com["sa"])[1]["data"]["meldungen"]
     assert len(m) == 2 and m[0]["kontext"]["position"]["ort"] == "Brena" and m[0]["status"] == "offen"
-    assert api("POST", "/api/community/meldungen/1", com["sa"], {"status": "erledigt", "notiz": "ok"})[0] == 200
-    assert bot.db.community_zeile("meldungen", 1, SID, G_A)["status"] == "erledigt" and bot.db.community_zeile("meldungen", 1, "2000", G_A) is None
+    assert api("POST", "/api/community/meldungen/1", com["sa"], {"status": "keine_aktion", "notiz": "ok"})[0] == 200
+    assert bot.db.community_zeile("meldungen", 1, SID, G_A)["status"] == "keine_aktion" and bot.db.community_zeile("meldungen", 1, "2000", G_A) is None
 
 
 def test_meldung_grenzen(com):
     bot.db.roster_upsert_login(G_A, SID, "Rabe")
     assert melden(com, spieler="Niemand")[0] == 404 and melden(com, text="kurz")[0] == 400 and melden(com, grund="x")[0] == 400 and melden(com, text="x" * 1001)[0] == 400
     assert [melden(com)[0] for _ in range(6)] == [200] * 5 + [429]
-    assert api("GET", "/api/me/spielernamen?q=ra", com["s"])[1]["data"]["namen"] == [] and api("GET", "/api/me/spielernamen?q=RAB", com["s"])[1]["data"]["namen"] == ["Rabe"]
+    assert api("GET", "/api/me/spielernamen", com["s"])[1]["data"]["namen"] == ["Rabe"] and api("GET", "/api/me/spielernamen?q=RAB", com["s"])[1]["data"]["namen"] == ["Rabe"]
     assert api("GET", "/api/me/spielernamen?q=%25%25%25", com["s"])[1]["data"]["namen"] == []
 
 
@@ -707,3 +707,190 @@ def test_meldungen_verschwinden_nach_180_tagen(com):
         bot.db.meldung_anlegen("2000", G_B, U, "x", "Rabe", "bug", "text", {}, j - alter * 86400, 99)
     bot.db.aktion_aufraeumen(j)
     assert [round((j - m["ts"]) / 86400) for m in bot.db.community_zeilen("meldungen", "2000", G_B)] == [179]
+
+
+# ── Faelle: Entscheidung, Ticket, Nachtrag ──
+class TKanal:
+    def __init__(self, id_, name): self.id, self.name, self.post, self.mention = id_, name, [], f"<#{id_}>"
+
+    async def send(self, **kw):
+        if kw.get("file"): kw["inhalt"] = kw["file"].fp.read()
+        self.post.append(kw)
+
+
+class TGuild:
+    """Discord-Server mit anlegbaren Ticket-Kanaelen."""
+    def __init__(self):
+        self.id, self.name, self.kanaele, self.rechte, self.fehler, self.filesize_limit = G_A, "G", {}, {}, None, 1000
+        self.default_role = Ding(id=1, name="@everyone", is_default=lambda: True, managed=False, permissions=discord.Permissions.none())
+        self.mod = Ding(id=20, name="Mod", is_default=lambda: False, managed=False, mention="<@&20>", permissions=discord.Permissions(manage_guild=True))
+        self.sup = Ding(id=21, name="Support", is_default=lambda: False, managed=False, mention="<@&21>", permissions=discord.Permissions.none())
+        self.roles, self.me = [self.default_role, self.mod, self.sup], Ding(id=9)
+
+    def get_channel(self, i): return self.kanaele.get(int(i))
+    def get_role(self, i): return next((r for r in self.roles if r.id == int(i)), None)
+    def get_member(self, i): return Ding(id=int(i), roles=[], display_name=f"M{i}")
+
+    async def create_text_channel(self, name, overwrites, reason):
+        if self.fehler: raise self.fehler
+        k = TKanal(700 + len(self.kanaele), name); self.kanaele[k.id], self.rechte[k.id] = k, overwrites; return k
+
+
+@pytest.fixture
+def fall(com, monkeypatch):
+    com["guilds"][G_A] = com["g"] = TGuild()
+
+    async def member(guild, uid): return guild.get_member(uid)
+    monkeypatch.setattr(bot, "_member_von", member)
+    com["liste"], com["banfehler"] = [], None
+
+    async def lesen(_c): return list(com["liste"]), "c", "k"
+
+    async def schreiben(_c, neu, *_a):
+        if com["banfehler"]: return False, com["banfehler"]
+        com["liste"][:] = neu; return True, ""
+    monkeypatch.setattr(bot, "_read_banlist", lesen); monkeypatch.setattr(bot, "_write_banlist", schreiben)
+    monkeypatch.setattr(bot.cfg, "bans", {}); monkeypatch.setattr(bot.cfg, "save_bans", lambda: None)
+    com["a"].api = object(); com["a"].data["ban_log"] = None
+    bot.db.roster_upsert_login(G_A, SID, "Rabe"); bot.db.roster_upsert_login(G_A, SID, "Kessel")
+    return com
+
+
+def entscheide(w, i, status, **kw): return api("POST", f"/api/community/meldungen/{i}", w["sa"], {"status": status, **kw})
+def zeile(i): return bot.db.community_zeile("meldungen", i, SID, G_A)
+def meine(w, s="s"): return api("GET", "/api/me/meldungen", w[s])[1]["data"]["meldungen"]
+
+
+def datei(w, i, inhalt, s="s", feld="datei"):
+    from aiohttp import FormData
+    from aiohttp.test_utils import TestClient, TestServer
+    bot._DASH_RATE_LIMIT_LAST.clear()
+
+    async def lauf():
+        f = FormData(); f.add_field(feld, inhalt, filename="../../x.exe", content_type="video/mp4")
+        async with TestClient(TestServer(bot.build_app())) as c:
+            r = await c.post(f"/api/me/meldungen/{i}/datei", data=f, cookies={bot._SESS_COOKIE: w[s]}); return r.status, await r.json()
+    return asyncio.run(lauf())
+
+
+def test_bannen_entscheidet_alle_offenen_meldungen_zum_spieler(fall):
+    melden(fall); melden(fall, spieler="Kessel"); melden(fall)
+    assert entscheide(fall, 1, "gebannt", notiz="Video gesehen")[1]["data"] == {"betroffen": 2} and fall["liste"] == ["Rabe"]            # gemeldet als „rabe“, gebannt wie der Server ihn kennt
+    assert [zeile(i)["status"] for i in (1, 2, 3)] == ["gebannt", "offen", "gebannt"] and zeile(1)["notiz"] == "Video gesehen" and not zeile(3)["notiz"]
+    assert "Fall 1" in bot._bans_of(fall["a"])["Rabe"]["reason"]
+    m = {x["id"]: x for x in meine(fall)}
+    assert m[1]["status"] == "gebannt" and "notiz" not in m[1] and "bearbeiter" not in m[1] and "kontext" not in m[1]            # Internes bleibt intern
+    assert entscheide(fall, 1, "keine_aktion")[0] == 409 and entscheide(fall, 1, "offen")[0] == 409                              # erst den Bann aufheben
+    assert entscheide(fall, 1, "entbannen")[0] == 200 and fall["liste"] == [] and zeile(1)["status"] == zeile(3)["status"] == "keine_aktion"
+    assert entscheide(fall, 1, "entbannen")[0] == 409
+
+
+def test_temporaerer_bann(fall):
+    melden(fall); j = time.time()
+    assert [entscheide(fall, 1, "temp_ban", stunden=h)[0] for h in (0, 8761, None, "3", True, 1.5)] == [400] * 6 and fall["liste"] == []
+    assert entscheide(fall, 1, "temp_ban", stunden=48)[0] == 200 and abs(zeile(1)["bis"] - j - 48 * 3600) < 5
+    assert abs(bot._bans_of(fall["a"])["Rabe"]["expires_at"] - zeile(1)["bis"]) < 1 and meine(fall)[0]["bis"] == zeile(1)["bis"]
+    assert entscheide(fall, 1, "temp_ban", stunden=1)[0] == 200 and bot._bans_of(fall["a"])["Rabe"]["expires_at"] < j + 3700       # Dauer aendern
+    assert entscheide(fall, 1, "gebannt")[0] == 200 and "expires_at" not in bot._bans_of(fall["a"])["Rabe"] and fall["liste"] == ["Rabe"]
+    assert entscheide(fall, 1, "temp_ban", stunden=5)[0] == 409 and zeile(1)["status"] == "gebannt"                              # aus dauerhaft wird nie still zeitlich
+
+
+def test_bann_fehler_aendert_den_status_nicht(fall):
+    melden(fall); fall["banfehler"] = "Nitrado sagt nein"
+    assert entscheide(fall, 1, "gebannt")[0] == 502 and zeile(1)["status"] == "offen"
+    fall["a"].api = None; assert entscheide(fall, 1, "gebannt")[0] == 409 and zeile(1)["status"] == "offen"
+    assert entscheide(fall, 1, "erledigt")[0] == 400 and entscheide(fall, 99, "beobachtung")[0] == 404
+
+
+def test_bannen_braucht_das_ban_recht(gast, monkeypatch):
+    bot.db.roster_upsert_login(G_A, SID, "Rabe"); melden(gast)
+    gast["darf"] = {"community": ["view", "edit"]}
+    assert entscheide(gast, 1, "gebannt")[0] == 403 and entscheide(gast, 1, "temp_ban", stunden=1)[0] == 403 and entscheide(gast, 1, "entbannen")[0] == 403
+    assert entscheide(gast, 1, "beobachtung")[0] == 200 and zeile(1)["status"] == "beobachtung"
+    assert api("DELETE", "/api/community/meldungen/1", gast["sa"])[0] == 403
+
+
+def test_melder_bekommt_nachricht(fall):
+    melden(fall); entscheide(fall, 1, "beobachtung")
+    time.sleep(0.05)
+    assert any(u == U and "Fall 1" in text(e) and "Unter Beobachtung" in text(e) for u, e in fall["dms"])
+
+
+def test_zurueckziehen_und_loeschen(fall):
+    for _ in range(3): melden(fall)
+    p = "/api/me/meldungen/"
+    assert api("DELETE", p + "1", fall["s"])[0] == 409 and api("POST", p + "1/zurueck", fall["s2"])[0] == 404                     # nur die eigene
+    assert api("POST", p + "1/zurueck", fall["s"])[0] == 200 and zeile(1)["status"] == "zurueckgezogen" and entscheide(fall, 1, "gebannt")[0] == 404
+    assert api("DELETE", p + "1", fall["s"])[0] == 200 and [m["id"] for m in meine(fall)] == [3, 2] and zeile(1) is not None      # Team behaelt sie
+    assert api("POST", p + "1/zurueck", fall["s"])[0] == 404 and meine(fall, "s2") == []
+    entscheide(fall, 2, "keine_aktion"); assert api("POST", p + "2/zurueck", fall["s"])[0] == 409
+    assert api("DELETE", "/api/community/meldungen/3", fall["sa"])[0] == 409 and api("DELETE", "/api/community/meldungen/2", fall["sa"])[0] == 200 and zeile(2) is None
+    bot.db._conn.execute("DELETE FROM meldungen"); assert melden(fall)[1]["data"]["fall"] == 4                                    # Nummern kommen nie doppelt vor
+
+
+def test_nachtrag_erstellt_genau_ein_ticket(fall):
+    melden(fall); g = fall["g"]; n = lambda s="s", **kw: api("POST", "/api/me/meldungen/1/nachtrag", fall[s], {"text": "Um 20 Uhr am Funkturm in Brena", **kw})  # noqa: E731
+    assert n()[0] == 409 and g.kanaele == {}                                                 # solange offen: noch nicht
+    kill("Rabe", "Falke", ort="Brena"); entscheide(fall, 1, "keine_aktion")
+    assert n("s2")[0] == 404 and n(text="kurz")[0] == 400 and n(link="javascript:alert(1)")[0] == 400 and n(link="http://x.de")[0] == 400 and g.kanaele == {}
+    st, d = n(link="https://youtu.be/abc?t=1"); k = g.kanaele[700]
+    assert st == 200 and k.name == "fall-0001-rabe" and d["data"]["ticket_url"].endswith("/700")
+    r = g.rechte[700]; assert r[g.default_role].view_channel is False and r[g.mod].view_channel and g.sup not in r and len(r) == 4
+    alles = " ".join(text(p["embed"]) for p in k.post); assert "Fall 1" in alles and "youtu.be" in alles and "Funkturm" in alles
+    assert "Falke" not in alles and k.post[0]["content"] == "<@&20>"                             # Kills des anderen stehen nicht im Ticket
+    n(text="", link="https://streamable.com/x"); assert len(g.kanaele) == 1 and len(k.post) == 3
+    t, = bot._ticket_open(bot._ticket_sicht(SID, G_A)); assert t["fall"] == 1 and t["ki_aus"] and t["role_ids"] == ["20"] and bot._ticket_support_rollen(bot._ticket_sicht(SID, G_A), t) == [g.mod]
+    del g.kanaele[700]; assert n()[0] == 429 and meine(fall)[0]["ticket_url"] is None         # geschlossen: nicht sofort wieder eins
+    bot.db.community_setzen("meldungen", 1, nachtrag_ts=time.time() - 4000); assert n()[0] == 200 and len(g.kanaele) == 1
+
+
+def test_ticket_kategorie_und_fehler(fall):
+    sicht = bot._ticket_sicht(SID, G_A); melden(fall); entscheide(fall, 1, "beobachtung")
+    bot._conn_store(sicht, "ticket_categories", [{"id": 1, "label": "Allgemein", "role_ids": ["20"]}, {"id": 2, "label": "Player Report", "role_ids": ["21"]}])
+    assert bot._melde_kategorien(sicht)[0]["id"] == 2
+    k = lambda w: api("POST", "/api/community/melde-kategorie", fall["sa"], {"kategorie": w})[0]  # noqa: E731
+    assert k("9") == 400 and k("1") == 200 and bot._melde_kategorien(sicht)[1] == [fall["g"].mod] and k(None) == 200 and bot._melde_kategorien(sicht)[0]["id"] == 2
+    fall["g"].fehler = discord.Forbidden(NS(status=403, reason="x"), "x")
+    st, d = api("POST", "/api/me/meldungen/1/nachtrag", fall["s"], {"text": "Um 20 Uhr am Funkturm"})
+    assert st == 502 and "Manage Channels" in d["error"] and bot._ticket_open(sicht) == [] and 1 not in bot._MELDE_LAEUFT
+
+
+PNG, MP4 = b"\x89PNG\r\n\x1a\n" + b"0" * 50, b"\x00\x00\x00\x18ftypmp42" + b"1" * 400
+
+
+def test_dateien_gehen_ins_ticket(fall):
+    melden(fall); entscheide(fall, 1, "keine_aktion"); assert datei(fall, 1, PNG)[0] == 409   # erst das Ticket
+    api("POST", "/api/me/meldungen/1/nachtrag", fall["s"], {"text": "Um 20 Uhr am Funkturm"}); k = fall["g"].kanaele[700]; k.post.clear()
+    assert datei(fall, 1, PNG) == (200, {"ok": True, "data": {"dateien": 1}}) and datei(fall, 1, MP4)[0] == 200
+    assert [p["file"].filename for p in k.post] == ["fall-0001-1.png", "fall-0001-2.mp4"] and k.post[1]["inhalt"] == MP4
+    assert datei(fall, 1, b"MZ" + b"x" * 90)[0] == 415 and datei(fall, 1, b"<html><script>")[0] == 415 and datei(fall, 1, b"")[0] == 400
+    assert datei(fall, 1, PNG + b"x" * 2000)[0] == 413 and datei(fall, 1, PNG + b"x" * 90000)[0] == 413 and datei(fall, 1, PNG, feld="x")[0] == 400
+    assert datei(fall, 1, PNG, s="s2")[0] == 404 and len(k.post) == 2
+    bot.db.community_setzen("meldungen", 1, dateien=10); assert datei(fall, 1, PNG)[0] == 409
+
+
+@pytest.mark.parametrize("kopf,art", [(b"\xff\xd8\xff\xe0", "jpg"), (b"RIFF1234WEBP", "webp"), (b"GIF89a", "gif"), (b"0000ftypqt  ", "mov"), (b"0000ftypisom", "mp4"), (b"0000ftypheic", None),
+                                      (b"\x1aE\xdf\xa3", "webm"), (b"%PDF-1.7", None), (b"", None), (b"PK\x03\x04", None)])
+def test_dateiart(kopf, art): assert bot._melde_dateiart(kopf) == art
+
+
+def test_kontext_drei_tage_und_hoechstens_fuenf_kills(fall):
+    j = time.time()
+    for i in range(7): kill("Rabe" if i % 2 else "X", "Y" if i % 2 else "Rabe", j - i * 3600)
+    kill("Rabe", "Alt", j - 4 * 86400); melden(fall)
+    k = json.loads(zeile(1)["kontext"])
+    assert len(k["kills"]) == 5 and all(x["ts"] > j - 5 * 3600 for x in k["kills"]) and k["stand"]["online"] is False and k["stand"]["gesehen"] and k["stand"]["gebannt"] is False
+    fall["a"].parser = NS(player_positions={"Rabe": {"position": "6600.0, 11200.0, 200.0", "last_seen": "2020-01-01T00:00:00+00:00"}})
+    bot.db._conn.execute("UPDATE player_roster SET last_login=1"); melden(fall)
+    assert json.loads(zeile(2)["kontext"])["position"] is None                                # uralte Position nicht als Stand ausgeben
+
+
+def test_alte_meldungen_bekommen_fallnummern(tmp_path):
+    import sqlite3
+    p = str(tmp_path / "alt.db"); c = sqlite3.connect(p)
+    c.execute("CREATE TABLE meldungen (id INTEGER PRIMARY KEY AUTOINCREMENT, service_id TEXT NOT NULL, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, user_name TEXT, spieler TEXT NOT NULL, "
+              "grund TEXT NOT NULL, text TEXT NOT NULL, kontext TEXT NOT NULL, ts REAL NOT NULL, status TEXT NOT NULL DEFAULT 'offen', bearbeiter TEXT, notiz TEXT)")
+    for s in ("1", "2", "1"): c.execute("INSERT INTO meldungen (service_id, guild_id, user_id, spieler, grund, text, kontext, ts) VALUES (?,5,1,'A','bug','t','{}',1)", (s,))
+    c.commit(); c.close()
+    for _ in range(2):
+        d = bot.EconomyDB(p); assert [r["fall"] for r in d._conn.execute("SELECT fall FROM meldungen ORDER BY id")] == [1, 1, 2]; d._conn.close()
