@@ -172,3 +172,12 @@ def test_datenschutz_nennt_die_neuen_daten():
                         (bot._DATENSCHUTZ_EN, ("appearance of the dashboard", "favourites", "static.xam.nu", "cdn.discordapp.com", "24 December 2026", "Player reports:", "Auctions:", "Polls:", "180 days"))):
         for wort in worte:
             assert wort in text, wort
+
+
+def test_avv_nennt_die_neuen_daten_und_verlangt_neue_zustimmung(monkeypatch):
+    for text, worte in ((bot._AVV_DE, ("24. Dezember 2026", "Auktionsgebote", "Stimmen in Abstimmungen", "Ranglisten", "Spieler-Meldungen", "180 Tagen")),
+                        (bot._AVV_EN, ("24 December 2026", "auction bids", "votes in polls", "rankings", "player reports", "180\ndays"))):
+        for wort in worte:
+            assert wort in text, wort
+    monkeypatch.setattr(bot.cfg, "consent", {"1": {"version": "2026-11-15", "ts": 1}, "2": {"version": bot._CONSENT_VERSION, "ts": 1}})
+    assert not bot._consent_ok({"id": "1"}) and bot._consent_ok({"id": "2"})

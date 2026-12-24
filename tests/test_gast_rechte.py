@@ -116,3 +116,26 @@ def test_gast_kopiert_einstellungen_nur_auf_erlaubte_server(reg):
     assert _ruf(_sitzung(GAST, True), anfrage)[0][0] == 409                  # auf A2 hat der Gast kein Recht
     st, d = _ruf(_sitzung(A), anfrage)[0]
     assert st == 200 and [e["service_id"] for e in d["data"]["ergebnis"]] == ["1001"]
+
+
+# ── „Ich helfe im Team“ auf der Startseite ──
+def _helfer(sid):
+    return {s["service_id"]: s["helfer"] for s in _ruf(sid, ("GET", "/api/servers/mine", None))[0][1]["data"]["servers"]}
+
+
+def test_startseite_kennt_die_server_auf_denen_man_hilft(reg):
+    assert len(_helfer(_sitzung(GAST, True))["1000"]) == len(bot._DASH_PERM_CATS)
+    assert _helfer(_sitzung(B, service="2000")) == {"1000": [{"de": "Karte", "en": "Map"}], "2000": None}     # am eigenen Server kein Helfer
+    assert _helfer(_sitzung(EXGAST)) == {} and set(_helfer(_sitzung(A)).values()) == {None}
+    assert all(v is None for v in _helfer(_sitzung("99", admin=True)).values())                               # Betreiber sieht alle, hilft aber nirgends
+
+
+def test_helfer_oeffnet_server_und_kehrt_zum_eigenen_zurueck(reg):
+    sid = _sitzung(B, service="2000"); s = bot._SESS_STORE[sid]
+    s["owned_guilds"] = [{"id": str(G_B), "name": "GB"}]; s["guild_id"] = str(G_B)
+    r = _ruf(sid, ("POST", "/api/servers/select", {"service_id": "1000"}), ("GET", "/api/session", None))
+    d = r[1][1]["data"]
+    assert r[0][0] == 200 and d["is_guest"] and d["guild_gewaehlt"] == str(G_A) and d["dash_perms"] == {"map": ["view"]} and not s["token"]
+    r = _ruf(sid, ("POST", "/api/my-guilds/select", {"guild_id": str(G_B)}), ("GET", "/api/session", None), ("GET", "/api/permissions/dashboard", None))
+    assert [x[0] for x in r] == [200, 200, 200] and not r[1][1]["data"]["is_guest"] and r[1][1]["data"]["service_id"] == "2000"
+    assert _ruf(sid, ("POST", "/api/servers/select", {"service_id": "1001"}))[0][0] == 403                      # kein Zugang ohne Berechtigung

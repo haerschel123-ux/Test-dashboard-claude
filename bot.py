@@ -47632,6 +47632,9 @@ async def post_my_guilds_select(request: web.Request) -> web.Response:
     sess["guild_id"] = gid
     eigene = _conns_meiner_guild(sess, gid)
     conn = eigene[0] if eigene else None
+    # War die Sitzung vorher als Helfer auf einem fremden Server, gilt das hier nicht mehr - sonst waere man am eigenen Server Gast.
+    besitzer = str(conn.data.get("owner_discord_id") or "") if conn is not None else ""
+    sess["is_guest"] = besitzer != "" and besitzer != str((sess.get("discord") or {}).get("id") or "")
     if conn is not None:
         # Es gibt schon einen Nitrado-Server in dieser Guild – direkt darauf.
         sess["service_id"] = conn.service_id
@@ -47697,6 +47700,12 @@ async def api_servers_mine(request: web.Request) -> web.Response:
         meine = eigene + gast
     meine = sorted(meine, key=lambda c: c.name.lower())
     aktuell = str(sess.get("service_id") or "")
+    konto = str((sess.get("discord") or {}).get("id") or "")
+
+    def helfer(c: ServerConnection) -> Optional[List[Dict[str, str]]]:
+        """Bereiche, in denen dieses Konto auf einem FREMDEN Server helfen darf (None = eigener Server oder kein Zugang)."""
+        rechte = _dash_guest_actions(konto, c) if c.guild_ids and str(c.data.get("owner_discord_id") or "") != konto else {}
+        return [{"de": de, "en": en} for k, de, en, _a in _DASH_PERM_CATS if rechte.get(k)] or None
     return ok({
         "current": aktuell or None,
         "servers": [{
@@ -47706,6 +47715,7 @@ async def api_servers_mine(request: web.Request) -> web.Response:
             "map_name": c.get("map_name") or None,
             "ftp_ok": bool(c.get("ftp_host")),
             "current": c.service_id == aktuell,
+            "helfer": helfer(c),
         } for c in meine],
     })
 
@@ -47745,6 +47755,9 @@ async def post_servers_select(request: web.Request) -> web.Response:
         # api_options). Ein Wechsel zu einem fremden Server loescht das
         # bewusst nicht - man soll von dort ohne Token zurueckkommen.
         sess["eigener_service_id"] = conn.service_id
+    elif not sess.get("is_admin") and conn.guild_ids and str(sess.get("guild_id") or "") not in {str(g) for g in conn.guild_ids}:
+        # Helfer: der Discord-Server gehoert zum gewaehlten Spielserver, sonst landet ein Neuladen wieder auf der Startseite.
+        sess["guild_id"] = str(conn.guild_id)
 
     sess["service_id"] = conn.service_id
     sess["map_name"] = conn.get("map_name")
@@ -48171,7 +48184,7 @@ async def post_setup_guild(request: web.Request) -> web.Response:
 # Bumpen, sobald sich Nutzungsbedingungen oder Auftragsverarbeitungsvereinbarung
 # inhaltlich aendern – dann muss jede Person erneut zustimmen, weil die alte
 # Zustimmung (an diese Version gebunden) nicht mehr passt.
-_CONSENT_VERSION = "2026-11-15"
+_CONSENT_VERSION = "2026-12-24"
 
 
 def _consent_ok(discord_user: Optional[Dict[str, Any]]) -> bool:
@@ -64013,7 +64026,7 @@ def _rechtsseite(lang: str, titel: str, zurueck: str, inhalt_html: str) -> str:
   :root{{--bg:#12140f;--panel:#20241b;--line:#3a4130;--txt:#e6e9df;--muted:#9aa189;--accent:#7cae3f}}
   body{{background:var(--bg);color:var(--txt);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
     max-width:760px;margin:0 auto;padding:32px 20px 60px;line-height:1.55}}
-  h1{{font-size:22px;margin-bottom:4px}}
+  h1{{font-size:22px;margin-bottom:4px;hyphens:auto;overflow-wrap:anywhere}}
   h2{{font-size:16px;margin-top:28px;color:var(--accent)}}
   a{{color:var(--accent)}}
   .zurueck{{display:inline-block;margin-bottom:20px;color:var(--muted);text-decoration:none}}
@@ -64738,7 +64751,7 @@ dashboard.</p>
 """
 
 _AVV_DE = """
-<p><i>Stand: 15. November 2026</i></p>
+<p><i>Stand: 24. Dezember 2026</i></p>
 <p>Auftragsverarbeitungsvereinbarung (AVV) nach Art. 28 DSGVO zwischen dir als Betreiber
 deines DayZ- und Discord-Servers („Verantwortlicher") und Deacon Härschel als Anbieter von
 Brigarde Killfeed („Auftragsverarbeiter"). Sie ergänzt die Nutzungsbedingungen und
@@ -64752,14 +64765,19 @@ für die Dauer der Nutzung des Dienstes und endet automatisch mit deren Beendigu
 Verantwortlichen betriebenen DayZ-Servers und (b) die Daten der Mitglieder seines
 Discord-Servers, soweit der Verantwortliche die entsprechenden Funktionen einschaltet –
 zum Zweck der Bereitstellung von Kill-Feed, Statistiken, Kartenanzeige, Economy und
-Shop, Community- und Moderationsfunktionen, KI-Helfer und verwandten Funktionen des
+Shop, Community- und Moderationsfunktionen (u. a. Aufgaben, Saison, Turniere, Abzeichen,
+Auktionen, Abstimmungen, Spieler-Meldungen), KI-Helfer und verwandten Funktionen des
 Dienstes (siehe Datenschutzerklärung Ziffern 4, 6, 8 und 11).</p>
 <h2>3. Art der Daten und Kategorien betroffener Personen</h2>
 <p>Betroffen sind die Spieler auf dem DayZ-Server und die Mitglieder des Discord-Servers
 des Verantwortlichen. Verarbeitet werden Spielerkennungen/Gamertags, In-Game-Positionen,
 Kill- und Trefferereignisse, Verbindungszeitpunkte, ggf. Chat-Inhalte, Discord-IDs und
-Benutzernamen, Level- und Economy-Daten, Käufe, Ticket-Inhalte, von Wortfilter oder
-Honeypot erfasste Nachrichten sowie an den KI-Helfer gerichtete Fragen.</p>
+Benutzernamen, Level- und Economy-Daten, Käufe, Geschenke samt Nachricht,
+Aufgaben-Fortschritt, Punkte, Ranglisten, Turnier- und Saisonergebnisse, Abzeichen,
+Auktionsgebote, Stimmen in Abstimmungen, Ticket-Inhalte, von Wortfilter oder Honeypot
+erfasste Nachrichten, an den KI-Helfer gerichtete Fragen sowie Spieler-Meldungen
+(meldende und gemeldete Person, Grund, Beschreibung, letzte Kills und letzte bekannte
+Position der gemeldeten Person, Bearbeitungsvermerk; Löschung nach 180 Tagen).</p>
 <h2>4. Ausnahme: Verifizierung</h2>
 <p>Für den serverübergreifenden Abgleich der Verifizierung (Zweitaccount-Erkennung über
 IP-Hash und Gerätekennung, „Lens") ist der Auftragsverarbeiter selbst Verantwortlicher
@@ -64810,7 +64828,7 @@ kann aber auf Anfrage besprochen werden.</p>
 """
 
 _AVV_EN = """
-<p><i>Last updated: 15 November 2026</i></p>
+<p><i>Last updated: 24 December 2026</i></p>
 <p>Data Processing Agreement (DPA) pursuant to Art. 28 GDPR between you as the operator
 of your DayZ and Discord server ("controller") and Deacon Härschel as the provider of
 Brigarde Killfeed ("processor"). It supplements the Terms of Service and applies
@@ -64824,14 +64842,19 @@ use of the service and ends automatically when it ends.</p>
 operated by the controller and (b) the data of the members of their Discord server, to
 the extent the controller enables the corresponding features – for the purpose of
 providing the kill feed, statistics, map display, economy and shop, community and
-moderation features, AI helper and related features of the service (see privacy policy
+moderation features (including tasks, seasons, tournaments, badges, auctions, polls and
+player reports), AI helper and related features of the service (see privacy policy
 Sections 4, 6, 8 and 11).</p>
 <h2>3. Types of data and categories of data subjects</h2>
 <p>Data subjects are the players on the DayZ server and the members of the controller's
 Discord server. Processed are player identifiers/gamertags, in-game positions, kill and
 hit events, connection times, where applicable chat content, Discord IDs and usernames,
-level and economy data, purchases, ticket content, messages captured by the word filter
-or honeypot and questions addressed to the AI helper.</p>
+level and economy data, purchases, gifts including their message, task progress, points,
+rankings, tournament and season results, badges, auction bids, votes in polls, ticket
+content, messages captured by the word filter or honeypot, questions addressed to the AI
+helper and player reports (reporting and reported person, reason, description, the reported
+person's latest kills and last known position, processing note; deleted after 180
+days).</p>
 <h2>4. Exception: verification</h2>
 <p>For the cross-server matching of verification (alt account detection via IP hash and
 device identifier, "Lens") the processor is itself the controller (privacy policy
@@ -66005,6 +66028,7 @@ async def stop_dashboard() -> None:
 # neue Fassung ersetzt werden (siehe _extract_assets).
 _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
     "index.html": (
+        "a6ce219885b7f0fdf19472f75b391c1b39cf7db7b855f31df453d2d0ad2893a5",
         "61cec62a9cfc95ea468f2cb8fa07900bc66cdcad18220b614effe8df16606e77",
         "92f5c157e41dc5e9152383d351912a01c982b66e8c15dcbe9a0e59502854d258",
         "8b8c86582f13d956acb6abc101aa9811f3efa7fc9e52ee50cd3fe57527bdcd47",
@@ -66050,6 +66074,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "7669dcb4c7cef2b712482e6d94f94e4a3498a23f60d9bc68d046728b9b420267",
     ),
     "styles.css": (
+        "b4382ad8da28f14ec7d1d01a6d6cf78dfe35191dfdc130254b4718e6f2583b14",
         "a8d048a21111652396f006fb58ced63b98c881342c78b12620419d6f1d670fe8",
         "d043d3746ab2c42ce7cab41f623022efea80a4d027a7f0e534d920d521ef1cd5",
         "bf41d77b1de704e48b6462a678d2bdd201951c95da096726195143ab9eaf84c8",
@@ -66118,6 +66143,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "3e8f3446b769d3d35f95bf691ffdf82beebbaff95872170c285fb2869780f93f",
     ),
     "app.js": (
+        "06b1a4b8c8157bdf1defa11de521d0428c162fa4493f919bfa1cbe7541be3905",
         "8b04c20a915c853d91016f6c6f9421c0a63a36c1e632bb3404ad4bbc97f689c5",
         "e83bfa27a782fd71c5f8ae3a2cfc995fa0e4811593b5ba21a37bcbc1512cc257",
         "e8a2019d021ede11528fb586dda31583fe757c4eafc8da490d99be0a69aa8845",
