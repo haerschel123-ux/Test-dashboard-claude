@@ -13,7 +13,7 @@ from embedded_assets import _EMBEDDED_ASSETS
 
 BEREICHE = {"overview", "feeds", "events", "diagnose", "zones", "factions", "discord_mgmt", "autotasks", "shop", "roleshop",
             "coupons", "tools", "map", "bans", "whitelist", "players", "economy", "announce", "server", "permissions",
-            "payment", "options", "serverfiles", "backup", "serverlist", "logs", "guildids", "modulmanager"}
+            "payment", "options", "community", "setup", "serverfiles", "backup", "serverlist", "logs", "guildids", "modulmanager"}
 KENNUNGEN = {"brand-avatar", "brand-name", "status-pill", "status-map", "status-players", "btn-refresh-status", "btn-lang",
              "btn-home", "me-avatar", "me-name", "me-status", "btn-logout", "bug-fab", "content", "toast",
              "footer-impressum", "footer-nutzungsbedingungen", "footer-datenschutz", "footer-avv"}

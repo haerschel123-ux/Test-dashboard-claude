@@ -65,7 +65,7 @@ import difflib
 import unicodedata
 from collections.abc import Sequence
 from datetime import datetime, timezone, timedelta, date
-from typing import Optional, Dict, List, Tuple, Any, Deque, Set, Iterable, Union
+from typing import Optional, Dict, List, Tuple, Any, Callable, Deque, Set, Iterable, Union
 from zoneinfo import ZoneInfo
 from embedded_assets import _EMBEDDED_ASSETS, _FEED_SYMBOLE  # riesiges Dict-Literal ausgelagert (siehe dortige Docstring)
 
@@ -936,6 +936,11 @@ FEED_TYPES: Dict[str, Dict[str, Any]] = {
     # Jeden Sonntag 19 Uhr (Zeitzone des Servers) die Bestenliste der Woche, siehe _wochenrueckblick_fuer.
     "weekly_recap":       {"label": "Wochenrückblick",       "gruppe": "Bot",
                            "emoji": "🏆", "farbe": 0xF1C40F},
+    # Community (Dashboard → Community): Saison-Ergebnis, Turniere und Auktionen. Meldungen gehoeren in einen Team-Channel.
+    "community":          {"label": "Community",             "gruppe": "Bot",
+                           "emoji": "👥", "farbe": 0x9B59B6},
+    "player_report":      {"label": "Spieler-Meldungen",     "gruppe": "Bot",
+                           "emoji": "📣", "farbe": 0xE67E22},
 }
 
 # Offline-Waechter („Server am Laufen halten“), siehe DayZBot._offline_waechter.
@@ -3729,7 +3734,7 @@ _FEED_SYMBOL: Dict[str, str] = {
     "flag_raise": "flag", "flag_lower": "flagunten", "combat_log": "rennen", "rage_quit": "wut",
     "killstreak": "pokal", "admin_action": "zone", "shop_log": "cart", "economy_log": "coin", "restart": "clock",
     "server_restart": "re", "adm_download": "laden", "rpt_download": "log", "alt_account": "doppelt",
-    "abandoned_bases": "ruine", "ce_events": "heli", "shop_offer": "tag", "weekly_recap": "pokal",
+    "abandoned_bases": "ruine", "ce_events": "heli", "shop_offer": "tag", "weekly_recap": "pokal", "community": "users", "player_report": "horn",
 }
 _SYMBOL_IDS: Dict[str, int] = {}        # Symbol -> Emoji-ID bei Discord (leer = noch nicht geladen)
 _SYMBOL_RE = re.compile("(" + "|".join(sorted(map(re.escape, _SYMBOL_EMOJI), key=len, reverse=True)) + ")\ufe0f?")
@@ -5032,7 +5037,7 @@ class ServerConnection:
         # zurueckspielen koennen.
         "backups",
         # Aufgaben (Tag/Woche/Monat) und der Stand des Wochenrueckblicks gehoeren genau einem Server.
-        "tagesaufgaben", "wochenrueckblick_zuletzt", "geschenke_aus",
+        "tagesaufgaben", "wochenrueckblick_zuletzt", "geschenke_aus", "saison", "abzeichen",
         # Ban-/Whitelist-Feld auf dem Nitrado-Server: erbt ein Kunde hier die
         # Kategorie oder den Settings-Key eines anderen, liest und beschreibt
         # der Bot auf SEINEM Server das falsche Einstellungsfeld.
@@ -6473,6 +6478,7 @@ class DayZBot(discord.Client):
         # Bot-Neustart überleben (timeout=None + feste custom_ids)
         try:
             self.add_view(VerifPanelView())          # Verifizierungs-Button (eine feste custom_id fuer alle Guilds)
+            self.add_dynamic_items(AbstimmungKnopf)  # Abstimmungen: die Nummern stehen in der custom_id
         except Exception as e:
             log.error(f"[BOT] Verifizierungs-View konnte nicht registriert werden: {e}")
         try:
@@ -6877,6 +6883,8 @@ class DayZBot(discord.Client):
             self.wochenrueckblick.start()
         if not self.aufgaben_pruefung.is_running():
             self.aufgaben_pruefung.start()
+        if not self.community_schleife.is_running():
+            self.community_schleife.start()
 
     async def init_nitrado(self, force: bool = False,
                            only: Optional[ServerConnection] = None):
@@ -7532,6 +7540,23 @@ class DayZBot(discord.Client):
 
     @aufgaben_pruefung.before_loop
     async def _before_aufgaben_pruefung(self):
+        await self.wait_until_ready()
+
+    # ── Community: Saison, Turniere, Auktionen, Abstimmungen, Abzeichen ──
+    @tasks.loop(minutes=1)
+    async def community_schleife(self):
+        abzeichen = self.community_schleife.current_loop % 5 == 0
+        platz = asyncio.Semaphore(5)                            # nebeneinander: ein langsamer Discord-Server bremst die anderen nicht
+
+        async def einer(conn: ServerConnection) -> None:
+            async with platz:
+                await _community_takt(conn, time.time(), abzeichen)
+        await asyncio.gather(*(einer(c) for c in connections.all()), return_exceptions=True)
+        if abzeichen:
+            _auktionen_verwaist_erstatten(time.time())
+
+    @community_schleife.before_loop
+    async def _before_community_schleife(self):
         await self.wait_until_ready()
 
     # ── Wochenrueckblick (Feed „weekly_recap“) ──
@@ -9918,7 +9943,7 @@ class DayZBot(discord.Client):
         noetig. Betrag 0 (Default) tut nichts, kein DB-Zugriff."""
         if not name:
             return
-        if conn is not None and schluessel in _AUFGABEN_GEZAEHLT and _aufgaben_einstellungen(conn)["enabled"]:
+        if conn is not None and schluessel in _AUFGABEN_GEZAEHLT and (_aufgaben_einstellungen(conn)["enabled"] or _abzeichen_einstellungen(conn)["enabled"]):
             await asyncio.get_running_loop().run_in_executor(None, db.aktion_zaehlen, conn.service_id, name, schluessel,
                                                                None, _ev_ort(conn, ev) if ev else None)
         aktionen = (conn.get("action_economy", {}) if conn is not None
@@ -11534,11 +11559,11 @@ def _auto_restart_marker_leeren(conn: ServerConnection) -> None:
     bot._task_restart_announced = {k for k in bot._task_restart_announced if k[0] != sid}
 
 
-def _auto_restart_task_setzen(conn: ServerConnection, first_time: Any, interval_hours: Any) -> float:
+def _auto_restart_task_setzen(conn: ServerConnection, first_time: Any, interval_hours: Any, erster: Optional[float] = None) -> float:
     """/auto restart: legt den Neustart-Plan als Auto-Aufgabe an (sichtbar und loeschbar im Dashboard
     unter Auto-Aufgaben) und ersetzt einen frueheren, per Befehl angelegten Plan. Gibt den ersten
     Zeitpunkt zurueck."""
-    nxt = _restart_zeitpunkt(first_time, interval_hours)
+    nxt = _restart_zeitpunkt(first_time, interval_hours) if erster is None else erster
     alle = _scheduled_tasks(conn)
     alle[:] = [t for t in alle if not (isinstance(t, dict) and t.get("quelle") == "auto_command")]
     alle.append({"id": _naechste_scheduled_task_id(conn), "task": "restart_server",
@@ -33062,6 +33087,10 @@ class EconomyDB:
                 ort         TEXT    NOT NULL DEFAULT '',
                 anzahl      INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (service_id, ingame_name, day, art, ort))""")
+            # Bauen und Flaggen insgesamt: aktion_tage wird nach 40 Tagen geleert, die PvE-Abzeichen zaehlen aber fuer immer.
+            c.execute("""CREATE TABLE IF NOT EXISTS aktion_gesamt (
+                service_id TEXT NOT NULL, ingame_name TEXT NOT NULL COLLATE NOCASE, art TEXT NOT NULL, anzahl INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (service_id, ingame_name, art))""")
             # ... und welche Belohnung schon abgeholt ist; day = Tag, Woche oder Monat (siehe _aufgaben_zeitraum). "wer" ist das Discord-Konto UND jeder verknuepfte Name: ein
             # umgehaengter Ingame-Name bringt dieselbe Belohnung nicht noch einmal.
             c.execute("""CREATE TABLE IF NOT EXISTS aufgaben_erledigt (
@@ -33071,6 +33100,40 @@ class EconomyDB:
                 wer        TEXT NOT NULL COLLATE NOCASE,
                 ts         REAL NOT NULL,
                 PRIMARY KEY (service_id, day, aufgabe, wer))""")
+            # ── Community: Saison, Abzeichen, Turniere, Auktionen, Abstimmungen, Meldungen ──
+            # Platz 0 je Saison ist nur die Marke "abgeschlossen"; der Primaerschluessel verhindert eine zweite Auszahlung.
+            c.execute("""CREATE TABLE IF NOT EXISTS saison_ergebnis (
+                service_id TEXT NOT NULL, guild_id INTEGER NOT NULL, saison TEXT NOT NULL, platz INTEGER NOT NULL,
+                user_id INTEGER NOT NULL DEFAULT 0, punkte INTEGER NOT NULL DEFAULT 0, ts REAL NOT NULL, role_id INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (service_id, guild_id, saison, platz))""")
+            # Was nach einer Auszahlung noch bei Discord zu tun ist (Rollen, Meldungen). Wird im selben Zug wie das Geld
+            # eingetragen und so lange wiederholt, bis es klappt - sonst ginge es bei einem Netzfehler oder Neustart verloren.
+            c.execute("""CREATE TABLE IF NOT EXISTS com_nachlauf (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, service_id TEXT NOT NULL, guild_id INTEGER NOT NULL, art TEXT NOT NULL,
+                daten TEXT NOT NULL, naechster REAL NOT NULL, versuche INTEGER NOT NULL DEFAULT 0)""")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_kills_zeit ON kills (service_id, created_at)")
+            c.execute("""CREATE TABLE IF NOT EXISTS abzeichen_erhalten (
+                service_id TEXT NOT NULL, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, abzeichen TEXT NOT NULL, ts REAL NOT NULL,
+                PRIMARY KEY (service_id, guild_id, user_id, abzeichen))""")
+            c.execute("""CREATE TABLE IF NOT EXISTS turniere (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, service_id TEXT NOT NULL, guild_id INTEGER NOT NULL, name TEXT NOT NULL,
+                daten TEXT NOT NULL, start REAL NOT NULL, ende REAL NOT NULL, status TEXT NOT NULL DEFAULT 'geplant',
+                message_id INTEGER, ergebnis TEXT)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS auktionen (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, service_id TEXT NOT NULL, guild_id INTEGER NOT NULL, name TEXT NOT NULL,
+                klassen TEXT NOT NULL, menge INTEGER NOT NULL, startgebot INTEGER NOT NULL, schritt INTEGER NOT NULL, ende REAL NOT NULL,
+                gebot INTEGER NOT NULL DEFAULT 0, bieter INTEGER NOT NULL DEFAULT 0, bieter_name TEXT, gebote INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'laeuft', created_at REAL NOT NULL)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS abstimmungen (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, service_id TEXT NOT NULL, guild_id INTEGER NOT NULL, frage TEXT NOT NULL,
+                optionen TEXT NOT NULL, ende REAL NOT NULL, channel_id INTEGER, message_id INTEGER, art TEXT NOT NULL DEFAULT 'frei',
+                wechsel INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'laeuft', sieger INTEGER)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS stimmen (
+                abstimmung_id INTEGER NOT NULL, user_id INTEGER NOT NULL, wahl INTEGER NOT NULL, PRIMARY KEY (abstimmung_id, user_id))""")
+            c.execute("""CREATE TABLE IF NOT EXISTS meldungen (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, service_id TEXT NOT NULL, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+                user_name TEXT, spieler TEXT NOT NULL, grund TEXT NOT NULL, text TEXT NOT NULL, kontext TEXT NOT NULL, ts REAL NOT NULL,
+                status TEXT NOT NULL DEFAULT 'offen', bearbeiter TEXT, notiz TEXT)""")
             c.execute("""CREATE TABLE IF NOT EXISTS spieler_einstellungen (
                 user_id   INTEGER PRIMARY KEY,
                 liefer_dm INTEGER NOT NULL DEFAULT 1)""")
@@ -33931,6 +33994,9 @@ class EconomyDB:
                 "INSERT INTO aktion_tage (service_id, ingame_name, day, art, ort, anzahl) VALUES (?,?,?,?,?,1) "
                 "ON CONFLICT(service_id, ingame_name, day, art, ort) DO UPDATE SET anzahl=anzahl+1",
                 (str(service_id), str(name), tag, str(art), str(ort or "")))
+            if art in ("build", "place", "flag_raise"):
+                self._conn.execute("INSERT INTO aktion_gesamt (service_id, ingame_name, art, anzahl) VALUES (?,?,?,1) "
+                                   "ON CONFLICT(service_id, ingame_name, art) DO UPDATE SET anzahl=anzahl+1", (str(service_id), str(name), str(art)))
             self._conn.commit()
 
     def aktion_aufraeumen(self, jetzt: Optional[float] = None) -> None:
@@ -33939,6 +34005,7 @@ class EconomyDB:
         with self._lock:
             self._conn.execute("DELETE FROM aktion_tage WHERE day<?", (time.strftime("%Y-%m-%d", time.gmtime(grenze)),))
             self._conn.execute("DELETE FROM aufgaben_erledigt WHERE ts<?", (grenze,))
+            self._conn.execute("DELETE FROM meldungen WHERE ts<?", (grenze - 140 * 86400,))         # Spieler-Meldungen: 180 Tage (steht so im Datenschutz)
             self._conn.commit()
 
     def aufgaben_stand(self, guild_id: int, service_id: str, namen: List[str], seit: float, jetzt: float) -> Dict[str, Any]:
@@ -34029,6 +34096,304 @@ class EconomyDB:
                                      "AND first_seen<=?", (guild_id, sid, seit, jetzt)).fetchone()["n"]
         return {"schuetzen": [dict(r) for r in schuetzen], "weit": dict(weit) if weit else None, "kills": int(kills),
                 "aktiv": [dict(r) for r in aktiv], "spieler": int(spieler), "neu": int(neu)}
+
+    # ── Community ──
+    def _geld_roh(self, guild_id: int, user_id: int, delta: int, gedeckelt: bool = True) -> None:
+        """Wallet aendern OHNE Commit, fuer Buchungen, die mit etwas anderem zusammen gelten muessen. Rueckzahlungen laufen ohne
+        Deckel: das Geld hat dem Spieler schon gehoert."""
+        hoechstens = self._max_balances(guild_id)[0] if gedeckelt else _SQLITE_INT_MAX
+        cur = self._conn.execute("UPDATE balances SET wallet = MIN(MAX(?, wallet), MAX(0, wallet + ?)) WHERE guild_id=? AND user_id=?",
+                                 (hoechstens, int(delta), int(guild_id), int(user_id)))
+        if cur.rowcount < 1 and delta > 0:                      # Konto inzwischen geloescht (wipe_money_on_leave): Geld nicht verlieren
+            self._conn.execute("INSERT INTO balances (guild_id, user_id, wallet, bank) VALUES (?,?,?,0)",
+                               (int(guild_id), int(user_id), min(int(delta), hoechstens)))
+
+    def _nachlauf_roh(self, service_id: str, guild_id: int, liste: Iterable[Tuple[str, Dict[str, Any]]], jetzt: float) -> None:
+        self._conn.executemany("INSERT INTO com_nachlauf (service_id, guild_id, art, daten, naechster) VALUES (?,?,?,?,?)",
+                               [(str(service_id), int(guild_id), art, json.dumps(d), jetzt) for art, d in liste])
+
+    def nachlauf_holen(self, service_id: str, jetzt: float, limit: int = 40) -> List[Dict[str, Any]]:
+        """Faellige Auftraege holen und dabei gleich den naechsten Versuch festlegen (1, 2, 4 ... Minuten): so nimmt sich niemand
+        denselben Auftrag doppelt, und nach einem Absturz ist er wieder dran."""
+        with self._buchung() as c:
+            zeilen = [dict(r) for r in c.execute("SELECT * FROM com_nachlauf WHERE service_id=? AND naechster<=? ORDER BY id LIMIT ?",
+                                                 (str(service_id), jetzt, limit)).fetchall()]
+            c.executemany("UPDATE com_nachlauf SET versuche=versuche+1, naechster=? WHERE id=?",
+                          [(jetzt + 60 * 2 ** min(z["versuche"], 9), z["id"]) for z in zeilen])
+        return zeilen
+
+    def nachlauf_fertig(self, id_: int) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM com_nachlauf WHERE id=?", (int(id_),))
+            self._conn.commit()
+
+    def auktionen_verwaist(self, jetzt: float) -> List[Dict[str, Any]]:
+        """Abgelaufen, aber noch offen - fuer Server, deren Discord-Zuordnung es nicht mehr gibt."""
+        with self._lock:
+            return [dict(r) for r in self._conn.execute("SELECT id, service_id, guild_id FROM auktionen WHERE status='laeuft' AND ende<=?", (jetzt,)).fetchall()]
+
+    @contextlib.contextmanager
+    def _buchung(self) -> Any:
+        """Mehrere Schritte ganz oder gar nicht."""
+        with self._lock:
+            try:
+                yield self._conn
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+
+    def saison_werte(self, guild_id: int, service_id: str, von: float, bis: float) -> Dict[int, Dict[str, int]]:
+        """Je Discord-Konto (nur verknuepfte): Kills (ein Opfer je Tag einmal, nie eigene Namen), Spielminuten, geschaffte Aufgaben."""
+        sid, konten = str(service_id), self.links_der_guild(guild_id)
+        von_name = {n.lower(): u for u, namen in konten.items() for n in namen}
+        aus = {u: {"kills": 0, "minuten": 0, "aufgaben": 0} for u in konten}
+        with self._lock:
+            kills = self._conn.execute("SELECT DISTINCT LOWER(killer_name) AS k, LOWER(victim_name) AS v, date(created_at,'unixepoch') AS d "
+                                       "FROM kills WHERE service_id=? AND created_at>=? AND created_at<?", (sid, von, bis)).fetchall()
+            zeit = self._conn.execute("SELECT LOWER(ingame_name) AS n, SUM(seconds) AS s FROM playtime_days WHERE guild_id=? AND service_id=? "
+                                      "AND day>=? AND day<? GROUP BY LOWER(ingame_name)", (guild_id, sid, *(
+                                          time.strftime("%Y-%m-%d", time.gmtime(t)) for t in (von, bis)))).fetchall()
+            fertig = self._conn.execute("SELECT wer, COUNT(*) AS n FROM aufgaben_erledigt WHERE service_id=? AND ts>=? AND ts<? "
+                                        "AND wer LIKE 'u:%' GROUP BY wer", (sid, von, bis)).fetchall()
+        gesehen = set()
+        for r in kills:
+            u = von_name.get(r["k"])
+            if u is not None and von_name.get(r["v"]) != u and (u, r["v"], r["d"]) not in gesehen:
+                gesehen.add((u, r["v"], r["d"]))
+                aus[u]["kills"] += 1
+        for r in zeit:
+            if r["n"] in von_name:
+                aus[von_name[r["n"]]]["minuten"] += int(r["s"] or 0) // 60
+        for r in fertig:
+            u = int(str(r["wer"])[2:])
+            if u in aus:
+                aus[u]["aufgaben"] += int(r["n"])
+        return aus
+
+    def saison_abschliessen(self, guild_id: int, service_id: str, saison: str, plaetze: List[Tuple[int, int, int, int]], jetzt: float,
+                            rollen: Optional[Dict[int, int]] = None, nachlauf: Iterable[Tuple[str, Dict[str, Any]]] = ()) -> bool:
+        """``plaetze``: (Platz, Konto, Punkte, Geld), ``rollen``: Platz -> vergebene Rolle. Eintragen und auszahlen in einem Zug.
+        False = war schon abgeschlossen."""
+        for _p, uid, _punkte, _geld in plaetze:
+            self.ensure_user(guild_id, uid)
+        try:
+            with self._buchung() as c:
+                c.executemany("INSERT INTO saison_ergebnis (service_id, guild_id, saison, platz, user_id, punkte, ts, role_id) VALUES (?,?,?,?,?,?,?,?)",
+                              [(str(service_id), guild_id, saison, 0, 0, 0, jetzt, 0)]
+                              + [(str(service_id), guild_id, saison, p, u, n, jetzt, (rollen or {}).get(p, 0)) for p, u, n, _g in plaetze])
+                self._nachlauf_roh(service_id, guild_id, nachlauf, jetzt)
+                for _p, uid, _punkte, geld in plaetze:
+                    if geld > 0:
+                        self._geld_roh(guild_id, uid, geld)
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+    def saison_fertig(self, guild_id: int, service_id: str, saison: str) -> bool:
+        with self._lock:
+            return self._conn.execute("SELECT 1 FROM saison_ergebnis WHERE service_id=? AND guild_id=? AND saison=? AND platz=0",
+                                      (str(service_id), guild_id, saison)).fetchone() is not None
+
+    def saison_sieger(self, guild_id: int, service_id: str, limit: int = 12) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(
+                "SELECT saison, platz, user_id, punkte, role_id FROM saison_ergebnis WHERE service_id=? AND guild_id=? AND platz>0 "
+                "ORDER BY saison DESC, platz LIMIT ?", (str(service_id), guild_id, limit)).fetchall()]
+
+    def abzeichen_werte(self, guild_id: int, service_id: str, user_id: int, namen: List[str]) -> Dict[str, int]:
+        sid, namen = str(service_id), [str(n) for n in namen][:20]
+        aus = {"kills": 0, "weit": 0, "stunden": 0, "einkaeufe": 0, "siege": 0, "bauen": 0, "flagge": 0}
+        marken = ",".join("?" * len(namen))
+        with self._lock:
+            if namen:
+                r = self._conn.execute(
+                    f"SELECT COUNT(DISTINCT LOWER(victim_name)||'|'||date(created_at,'unixepoch')) AS n, MAX(CAST(distance AS REAL)) AS w FROM kills "
+                    f"WHERE service_id=? AND killer_name COLLATE NOCASE IN ({marken}) AND victim_name COLLATE NOCASE NOT IN ({marken})",
+                    (sid, *namen, *namen)).fetchone()
+                aus["kills"], aus["weit"] = int(r["n"] or 0), int(r["w"] or 0)
+                aus["stunden"] = int(self._conn.execute(
+                    f"SELECT COALESCE(SUM(total_playtime_seconds),0) AS s FROM player_roster WHERE guild_id=? AND service_id=? "
+                    f"AND ingame_name IN ({marken})", (guild_id, sid, *namen)).fetchone()["s"]) // 3600
+                for r in self._conn.execute(f"SELECT art, SUM(anzahl) AS n FROM aktion_gesamt WHERE service_id=? AND ingame_name IN ({marken}) GROUP BY art",
+                                            (sid, *namen)).fetchall():
+                    aus["flagge" if r["art"] == "flag_raise" else "bauen"] += int(r["n"])
+            aus["einkaeufe"] = int(self._conn.execute(
+                "SELECT COUNT(*) AS n FROM purchases WHERE service_id=? AND guild_id=? AND user_id=? AND total_price>0",
+                (sid, guild_id, user_id)).fetchone()["n"])
+            aus["siege"] = int(self._conn.execute(
+                "SELECT COUNT(*) AS n FROM saison_ergebnis WHERE service_id=? AND guild_id=? AND user_id=? AND platz=1",
+                (sid, guild_id, user_id)).fetchone()["n"]) + sum(
+                1 for r in self._conn.execute("SELECT ergebnis FROM turniere WHERE service_id=? AND guild_id=? AND status='beendet'",
+                                              (sid, guild_id)).fetchall()
+                if (json.loads(r["ergebnis"] or "[]") or [{}])[0].get("uid") == str(user_id))
+        return aus
+
+    def abzeichen_von(self, guild_id: int, service_id: str, user_id: int) -> Dict[str, float]:
+        with self._lock:
+            return {str(r["abzeichen"]): float(r["ts"]) for r in self._conn.execute(
+                "SELECT abzeichen, ts FROM abzeichen_erhalten WHERE service_id=? AND guild_id=? AND user_id=?",
+                (str(service_id), guild_id, user_id)).fetchall()}
+
+    def abzeichen_geben(self, guild_id: int, service_id: str, user_id: int, abzeichen: str, jetzt: float, rolle: Any = None) -> bool:
+        with self._buchung() as c:
+            cur = c.execute("INSERT OR IGNORE INTO abzeichen_erhalten (service_id, guild_id, user_id, abzeichen, ts) VALUES (?,?,?,?,?)",
+                            (str(service_id), guild_id, user_id, abzeichen, jetzt))
+            if cur.rowcount > 0 and rolle:
+                self._nachlauf_roh(service_id, guild_id, [("rolle", {"uid": user_id, "rolle": int(rolle), "grund": "Abzeichen"})], jetzt)
+            return cur.rowcount > 0
+
+    def community_zeilen(self, tabelle: str, service_id: str, guild_id: int, status: Optional[Tuple[str, ...]] = None, limit: int = 50) -> List[Dict[str, Any]]:
+        if tabelle not in ("turniere", "auktionen", "abstimmungen", "meldungen"):
+            raise ValueError(tabelle)
+        wo = f" AND status IN ({','.join('?' * len(status))})" if status else ""
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(f"SELECT * FROM {tabelle} WHERE service_id=? AND guild_id=?{wo} ORDER BY id DESC LIMIT ?",
+                                                        (str(service_id), guild_id, *(status or ()), limit)).fetchall()]
+
+    def community_zeile(self, tabelle: str, id_: int, service_id: str, guild_id: int) -> Optional[Dict[str, Any]]:
+        """Immer mit Server UND Guild – eine fremde Nummer findet nichts."""
+        if tabelle not in ("turniere", "auktionen", "abstimmungen", "meldungen"):
+            raise ValueError(tabelle)
+        with self._lock:
+            r = self._conn.execute(f"SELECT * FROM {tabelle} WHERE id=? AND service_id=? AND guild_id=?",
+                                   (int(id_), str(service_id), int(guild_id))).fetchone()
+        return dict(r) if r else None
+
+    def community_setzen(self, tabelle: str, id_: int, nur_status: Optional[str] = None, **werte: Any) -> bool:
+        """Spalten setzen; mit ``nur_status`` nur, wenn die Zeile noch in diesem Status ist (True = hat geklappt)."""
+        if tabelle not in ("turniere", "abstimmungen", "meldungen") or not set(werte) <= {
+                "status", "message_id", "sieger", "bearbeiter", "notiz", "ende"}:
+            raise ValueError(tabelle)
+        with self._lock:
+            cur = self._conn.execute(f"UPDATE {tabelle} SET {', '.join(k + '=?' for k in werte)} WHERE id=?" + (" AND status=?" if nur_status else ""),
+                                     (*werte.values(), int(id_), *((nur_status,) if nur_status else ())))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def turnier_anlegen(self, service_id: str, guild_id: int, name: str, daten: Dict[str, Any], start: float, ende: float) -> int:
+        with self._lock:
+            cur = self._conn.execute("INSERT INTO turniere (service_id, guild_id, name, daten, start, ende) VALUES (?,?,?,?,?,?)",
+                                     (str(service_id), guild_id, name, json.dumps(daten), start, ende))
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def turnier_kills(self, service_id: str, von: float, bis: float) -> List[Tuple[str, str, float, str, str, float]]:
+        with self._lock:
+            return [(str(r["killer_name"] or "").lower(), str(r["victim_name"] or "").lower(), float(r["d"] or 0), str(r["weapon"] or "").lower(),
+                     str(r["ort"] or ""), float(r["created_at"])) for r in self._conn.execute(
+                "SELECT killer_name, victim_name, CAST(distance AS REAL) AS d, weapon, ort, created_at FROM kills WHERE service_id=? "
+                "AND created_at>=? AND created_at<=? ORDER BY created_at", (str(service_id), von, bis)).fetchall()]
+
+    def turnier_beenden(self, id_: int, guild_id: int, ergebnis: List[Dict[str, Any]], geld: List[Tuple[int, int]],
+                        service_id: str = "", nachlauf: Iterable[Tuple[str, Dict[str, Any]]] = (), jetzt: float = 0.0) -> bool:
+        for uid, _g in geld:
+            self.ensure_user(guild_id, uid)
+        with self._buchung() as c:
+            if c.execute("UPDATE turniere SET status='beendet', ergebnis=? WHERE id=? AND status='laeuft'", (json.dumps(ergebnis), int(id_))).rowcount < 1:
+                return False
+            for uid, betrag in geld:
+                self._geld_roh(guild_id, uid, betrag)
+            self._nachlauf_roh(service_id, guild_id, nachlauf, jetzt)
+        return True
+
+    def auktion_anlegen(self, service_id: str, guild_id: int, name: str, klassen: List[str], menge: int, start: int, schritt: int,
+                        ende: float, jetzt: float) -> int:
+        with self._lock:
+            cur = self._conn.execute("INSERT INTO auktionen (service_id, guild_id, name, klassen, menge, startgebot, schritt, ende, created_at) "
+                                     "VALUES (?,?,?,?,?,?,?,?,?)", (str(service_id), guild_id, name, json.dumps(klassen), menge, start, schritt, ende, jetzt))
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def auktion_bieten(self, id_: int, service_id: str, guild_id: int, user_id: int, name: str, betrag: int, jetzt: float) -> Tuple[str, Dict[str, Any]]:
+        """Gebot abgeben: das Geld ist sofort weg und kommt zurueck, sobald jemand mehr bietet. Alles in einem Zug.
+        Codes: ok | weg | zu_wenig | guthaben. Die Zeile danach (bei ``ok`` samt ``ueberboten``: wer sein Geld zurueckbekam)."""
+        self.ensure_user(guild_id, user_id)
+        with self._buchung() as c:
+            r = c.execute("SELECT * FROM auktionen WHERE id=? AND service_id=? AND guild_id=?", (int(id_), str(service_id), guild_id)).fetchone()
+            if r is None or r["status"] != "laeuft" or float(r["ende"]) <= jetzt:
+                return "weg", {}
+            a = dict(r)
+            if betrag < (a["gebot"] + a["schritt"] if a["bieter"] else a["startgebot"]):
+                return "zu_wenig", a
+            zahlen = betrag - (a["gebot"] if a["bieter"] == user_id else 0)        # wer sich selbst ueberbietet, zahlt die Differenz
+            if c.execute("UPDATE balances SET wallet = wallet - ? WHERE guild_id=? AND user_id=? AND wallet >= ?",
+                         (zahlen, guild_id, user_id, zahlen)).rowcount < 1:
+                return "guthaben", a
+            ueberboten = a["bieter"] if a["bieter"] and a["bieter"] != user_id else 0
+            if ueberboten:
+                self._geld_roh(guild_id, ueberboten, a["gebot"], gedeckelt=False)
+            ende = max(float(a["ende"]), jetzt + 120)               # letzte Sekunde: verlaengern, damit andere reagieren koennen
+            c.execute("UPDATE auktionen SET gebot=?, bieter=?, bieter_name=?, gebote=gebote+1, ende=? WHERE id=?",
+                      (betrag, user_id, name[:80], ende, int(id_)))
+            return "ok", {**a, "gebot": betrag, "bieter": user_id, "bieter_name": name[:80], "ende": ende, "ueberboten": ueberboten, "altes_gebot": a["gebot"]}
+
+    def auktion_schliessen(self, id_: int, jetzt: float, abbruch: bool = False) -> Optional[Dict[str, Any]]:
+        """Abgelaufene Auktion beenden (der Gewinner bekommt einen offenen Gewinn) oder abbrechen (Geld zurueck). None = nichts zu tun."""
+        with self._buchung() as c:
+            r = c.execute("SELECT * FROM auktionen WHERE id=? AND status='laeuft'", (int(id_),)).fetchone()
+            if r is None or (not abbruch and float(r["ende"]) > jetzt):
+                return None
+            a = dict(r)
+            c.execute("UPDATE auktionen SET status=? WHERE id=?", ("abgebrochen" if abbruch else "beendet", int(id_)))
+            if a["bieter"] and abbruch:
+                self._geld_roh(a["guild_id"], a["bieter"], a["gebot"], gedeckelt=False)
+            elif a["bieter"]:
+                c.execute("INSERT INTO rad_gewinne (guild_id, service_id, user_id, typ, name, daten, ts) VALUES (?,?,?,?,?,?,?)",
+                          (a["guild_id"], a["service_id"], a["bieter"], "klassen", a["name"], json.dumps(
+                              {"klassen": json.loads(a["klassen"]), "menge": a["menge"], "auktion": a["id"]}), jetzt))
+            return a
+
+    def abstimmung_anlegen(self, service_id: str, guild_id: int, frage: str, optionen: List[str], ende: float, channel_id: Optional[int],
+                           art: str, wechsel: int) -> int:
+        with self._lock:
+            cur = self._conn.execute("INSERT INTO abstimmungen (service_id, guild_id, frage, optionen, ende, channel_id, art, wechsel) VALUES (?,?,?,?,?,?,?,?)",
+                                     (str(service_id), guild_id, frage, json.dumps(optionen), ende, channel_id, art, wechsel))
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def abstimmen(self, id_: int, guild_id: int, user_id: int, wahl: int, jetzt: float) -> bool:
+        with self._buchung() as c:
+            r = c.execute("SELECT optionen, ende, status FROM abstimmungen WHERE id=? AND guild_id=?", (int(id_), int(guild_id))).fetchone()
+            if r is None or r["status"] != "laeuft" or float(r["ende"]) <= jetzt or not 0 <= wahl < len(json.loads(r["optionen"])):
+                return False
+            c.execute("INSERT INTO stimmen (abstimmung_id, user_id, wahl) VALUES (?,?,?) ON CONFLICT(abstimmung_id, user_id) DO UPDATE SET wahl=excluded.wahl",
+                      (int(id_), user_id, wahl))
+        return True
+
+    def stimmen_stand(self, id_: int, user_id: int = 0) -> Tuple[Dict[int, int], Optional[int]]:
+        with self._lock:
+            zahl = {int(r["wahl"]): int(r["n"]) for r in self._conn.execute(
+                "SELECT wahl, COUNT(*) AS n FROM stimmen WHERE abstimmung_id=? GROUP BY wahl", (int(id_),)).fetchall()}
+            r = self._conn.execute("SELECT wahl FROM stimmen WHERE abstimmung_id=? AND user_id=?", (int(id_), int(user_id))).fetchone()
+        return zahl, int(r["wahl"]) if r else None
+
+    def meldung_anlegen(self, service_id: str, guild_id: int, user_id: int, user_name: str, spieler: str, grund: str, text: str,
+                        kontext: Dict[str, Any], jetzt: float, hoechstens: int) -> Optional[int]:
+        """None = heute schon zu viele Meldungen von diesem Konto."""
+        with self._lock:
+            if self._conn.execute("SELECT COUNT(*) AS n FROM meldungen WHERE service_id=? AND user_id=? AND ts>=?",
+                                  (str(service_id), user_id, jetzt - 86400)).fetchone()["n"] >= hoechstens:
+                return None
+            cur = self._conn.execute("INSERT INTO meldungen (service_id, guild_id, user_id, user_name, spieler, grund, text, kontext, ts) VALUES (?,?,?,?,?,?,?,?,?)",
+                                     (str(service_id), guild_id, user_id, user_name[:80], spieler, grund, text, json.dumps(kontext), jetzt))
+            self._conn.execute("DELETE FROM meldungen WHERE service_id=? AND ts<?", (str(service_id), jetzt - 180 * 86400))
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def kills_von(self, service_id: str, name: str, seit: float, limit: int = 10) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(
+                "SELECT created_at AS ts, killer_name AS killer, victim_name AS opfer, weapon AS waffe, distance AS weite, ort FROM kills "
+                "WHERE service_id=? AND created_at>=? AND (killer_name=? COLLATE NOCASE OR victim_name=? COLLATE NOCASE) ORDER BY created_at DESC LIMIT ?",
+                (str(service_id), seit, name, name, limit)).fetchall()]
+
+    def roster_namen(self, guild_id: int, service_id: str, suche: str, limit: int = 8) -> List[str]:
+        muster = "%" + re.sub(r"([%_\\])", r"\\\1", suche) + "%"
+        with self._lock:
+            return [str(r["ingame_name"]) for r in self._conn.execute(
+                "SELECT ingame_name FROM player_roster WHERE guild_id=? AND service_id=? AND ingame_name LIKE ? ESCAPE '\\' "
+                "ORDER BY last_login DESC LIMIT ?", (guild_id, str(service_id), muster, limit)).fetchall()]
 
     # ── Einstellungen eines Spielers ──
     def liefer_dm(self, user_id: int) -> bool:
@@ -44363,6 +44728,12 @@ def _audit_label(method: str, path: str) -> str:
     exact = _AUDIT_LABELS.get((method, path))
     if exact:
         return exact
+    if path.startswith("/api/community/"):
+        teil = {"saison": "Saison", "abzeichen": "Abzeichen", "turniere": "Turniere", "auktionen": "Auktionen", "abstimmungen": "Abstimmungen",
+                "meldungen": "Spieler-Meldungen"}.get(path.split("/")[3], "?")
+        return f"Community: {teil} geändert"
+    if path == "/api/einrichtung":
+        return "Einrichtungs-Assistent benutzt"
     if path.startswith("/api/shop/items/") and path.endswith("/angebot"):
         return "Shop-Angebot beendet" if method == "DELETE" else "Shop-Angebot gestartet"
     if path.startswith("/api/shop/items/"):
@@ -45898,6 +46269,7 @@ _DASH_PERM_CATS: Tuple[Tuple[str, str, str, Tuple[str, ...]], ...] = (
     ("announce", "Ankündigungen", "Announcements", ("view", "create", "edit", "delete")),
     ("server", "Server", "Server", ("view", "edit")),
     ("events", "Event Vorlagen", "Event Templates", ("view", "create", "edit", "delete")),
+    ("community", "Community", "Community", ("view", "create", "edit", "delete")),
 )
 _DASH_PERM_CAT_KEYS = frozenset(k for k, *_ in _DASH_PERM_CATS)
 _DASH_PERM_ACTIONS = ("view", "create", "edit", "delete")
@@ -48512,6 +48884,14 @@ def _feed_vorschau(conn: ServerConnection, key: str, feed: Dict[str, Any], unter
                 "weit": {"name": "Falke_21", "weapon": "Mosin 91/30", "d": 612.0}, "kills": 87, "spieler": 64, "neu": 11,
                 "aktiv": [{"name": "Nordwind", "s": 93600}, {"name": "Falke_21", "s": 81000}, {"name": "Rabe77", "s": 64800}]},
                 jetzt - 7 * 86400, jetzt))
+        if key == "community":
+            return _mit_symbolen(_auktion_embed(conn, {"name": "NVG-Set", "menge": 1, "startgebot": 1000, "ende": time.time() + 86400, "bieter": 0}, "neu"))
+        if key == "player_report":
+            e = discord.Embed(title=_tx(sprache, "📣 SPIELER GEMELDET", "📣 PLAYER REPORTED"), color=0xE67E22,
+                              description=_tx(sprache, "Trifft durch Wände bei Vybor.", "Hits through walls near Vybor."))
+            e.add_field(name=_tx(sprache, "Spieler", "Player"), value="Falke_21", inline=True)
+            e.add_field(name=_tx(sprache, "Grund", "Reason"), value="Cheating", inline=True)
+            return _mit_symbolen(e)
         if key == "restart":
             return _mit_symbolen(DayZBot._restart_countdown_bauen(bot, conn, time.time() + 900, 15))
         ev = _feed_vorschau_ereignis(key, _aktuelle_karte(conn))
@@ -60922,6 +61302,17 @@ _AUFGABEN_STANDARD: Dict[str, Any] = {"enabled": False, "auto": True, "pro_tag":
     {"id": "w3", "zeitraum": "woche", "typ": "kills", "ziel": 3, "meter": 200, "belohnung": 5000},
     {"id": "m1", "zeitraum": "monat", "typ": "spielzeit", "ziel": 2400, "belohnung": 12000},
     {"id": "m2", "zeitraum": "monat", "typ": "bauen", "ziel": 300, "belohnung": 10000}]}
+_AUFGABEN_PVE: List[Dict[str, Any]] = [                      # dieselbe Liste ohne Kaempfe gegen Spieler
+    {"id": "a1", "zeitraum": "tag", "typ": "spielzeit", "ziel": 60, "belohnung": 500},
+    {"id": "a2", "zeitraum": "tag", "typ": "login", "ziel": 1, "belohnung": 100},
+    {"id": "a3", "zeitraum": "tag", "typ": "bauen", "ziel": 10, "belohnung": 300},
+    {"id": "p1", "zeitraum": "tag", "typ": "flagge", "ziel": 1, "belohnung": 300},
+    {"id": "a5", "zeitraum": "tag", "typ": "emote", "ziel": 3, "belohnung": 100},
+    {"id": "w1", "zeitraum": "woche", "typ": "spielzeit", "ziel": 600, "belohnung": 3000},
+    {"id": "p2", "zeitraum": "woche", "typ": "bauen", "ziel": 80, "belohnung": 3000},
+    {"id": "p3", "zeitraum": "woche", "typ": "flagge", "ziel": 4, "belohnung": 2000},
+    {"id": "m1", "zeitraum": "monat", "typ": "spielzeit", "ziel": 2400, "belohnung": 12000},
+    {"id": "m2", "zeitraum": "monat", "typ": "bauen", "ziel": 300, "belohnung": 10000}]
 
 
 def _aufgaben_orte(karte: str) -> List[Dict[str, str]]:
@@ -61163,6 +61554,1248 @@ async def api_economy_aufgaben(request: web.Request) -> web.Response:
                "bedingungen": _AUFGABEN_BEDINGUNGEN, "orte": _aufgaben_orte(_aktuelle_karte(conn)), "karte": _aktuelle_karte(conn),
                "waffen": list(dict.fromkeys(db.kill_waffen(conn.service_id) + list(_AUFGABEN_WAFFEN))),
                "faktor": _AUFGABEN_ZEITRAUM, "max": _AUFGABEN_MAX, "laufend": [a["id"] for a in _aufgaben_aktuell(conn, time.time())]})
+
+
+# ══════════════════════════════════════════════════════════════
+#  Community: Saison mit Rangliste, Abzeichen, Turniere, Auktionen, Abstimmungen und Spieler-Meldungen
+#
+#  Gewertet werden nur Spieler, die ihren Ingame-Namen mit /link verknuepft haben – sonst wuesste der Bot nicht, wem er
+#  einen Preis geben soll. Ein Takt je Minute (community_takt) startet, zaehlt und beendet alles; jede Auszahlung haengt an
+#  einem Statuswechsel in derselben Buchung und kann deshalb nicht doppelt laufen.
+# ══════════════════════════════════════════════════════════════
+_COM_GELD_MAX = 1_000_000_000
+_SAISON_STANDARD: Dict[str, Any] = {"enabled": False, "punkte": {"kills": 10, "stunden": 5, "aufgaben": 15}, "preise": [
+    {"geld": 10000, "role_id": None}, {"geld": 5000, "role_id": None}, {"geld": 2500, "role_id": None}]}
+# (Schluessel, Zaehler, Schwelle, Symbol, deutsch, englisch)
+_ABZEICHEN: Tuple[Tuple[str, str, int, str, str, str], ...] = (
+    ("kills10", "kills", 10, "aim", "Erste Beute", "First blood"), ("kills100", "kills", 100, "skull", "Jäger", "Hunter"),
+    ("kills500", "kills", 500, "krone", "Legende", "Legend"),
+    ("weit300", "weit", 300, "visier", "Scharfschütze", "Marksman"), ("weit600", "weit", 600, "auge", "Adlerauge", "Eagle eye"),
+    ("stunden10", "stunden", 10, "clock", "Angekommen", "Settled in"), ("stunden50", "stunden", 50, "home", "Stammspieler", "Regular"),
+    ("stunden250", "stunden", 250, "ruine", "Urgestein", "Veteran"),
+    ("kauf5", "einkaeufe", 5, "cart", "Kunde", "Customer"), ("kauf50", "einkaeufe", 50, "beutel", "Großeinkäufer", "Big spender"),
+    ("sieg1", "siege", 1, "pokal", "Sieger", "Winner"), ("sieg5", "siege", 5, "star", "Champion", "Champion"),
+    # Nur auf PvE-Servern, dort anstelle der fuenf Kill-Abzeichen:
+    ("bau50", "bauen", 50, "build", "Handwerker", "Handyman"), ("bau500", "bauen", 500, "hammer", "Baumeister", "Master builder"),
+    ("bau2500", "bauen", 2500, "crate", "Architekt", "Architect"),
+    ("flagge1", "flagge", 1, "flag", "Flagge gezeigt", "Flying the flag"), ("flagge25", "flagge", 25, "zone", "Burgherr", "Lord of the castle"))
+_MELDE_GRUENDE = ("cheating", "combatlog", "beleidigung", "bug", "sonstiges")
+_MELDUNGEN_PRO_TAG = 5
+_TURNIER_WERTUNG = ("kills", "opfer", "weit")
+
+
+def _com_ganz(v: Any, lo: int, hi: int) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi
+
+
+def _com_text(v: Any, lo: int, hi: int) -> Optional[str]:
+    """Einzeiliger Text aus dem Dashboard oder None."""
+    t = re.sub(r"\s+", " ", v).strip() if isinstance(v, str) else ""
+    return t if lo <= len(t) <= hi else None
+
+
+def _com_preise_pruefen(roh: Any) -> Union[List[Dict[str, Any]], str]:
+    if not isinstance(roh, list) or not 1 <= len(roh) <= 3:
+        return "Ungültige Preise."
+    aus = []
+    for p in roh:
+        geld, rolle = (p.get("geld"), p.get("role_id")) if isinstance(p, dict) else (None, None)
+        if not _com_ganz(geld, 0, _COM_GELD_MAX):
+            return "Preisgeld: bitte eine Zahl von 0 bis 1.000.000.000."
+        if rolle not in (None, "") and not (isinstance(rolle, str) and re.fullmatch(r"\d{1,20}", rolle)):
+            return "Ungültige Rolle."
+        aus.append({"geld": geld, "role_id": rolle or None})
+    return aus
+
+
+def _saison_pruefen(roh: Any) -> Union[Dict[str, Any], str]:
+    punkte = roh.get("punkte") if isinstance(roh, dict) else None
+    if not isinstance(roh, dict) or not isinstance(roh.get("enabled"), bool) or not isinstance(punkte, dict):
+        return "Ungültige Angabe."
+    if not all(_com_ganz(punkte.get(k), 0, 1000) for k in _SAISON_STANDARD["punkte"]):
+        return "Punkte: bitte Zahlen von 0 bis 1000."
+    preise = _com_preise_pruefen(roh.get("preise"))
+    if isinstance(preise, str):
+        return preise
+    ab = roh.get("ab")
+    return {"enabled": roh["enabled"], "punkte": {k: punkte[k] for k in _SAISON_STANDARD["punkte"]}, "preise": preise,
+            **({"ab": ab} if isinstance(ab, str) and re.fullmatch(r"\d{4}-\d{2}", ab) else {})}
+
+
+def _saison_einstellungen(conn: ServerConnection) -> Dict[str, Any]:
+    e = _saison_pruefen(conn.get("saison"))
+    return e if isinstance(e, dict) else copy.deepcopy(_SAISON_STANDARD)
+
+
+def _saison_rangliste(conn: ServerConnection, gid: int, von: float, bis: float) -> List[Dict[str, Any]]:
+    p = _saison_einstellungen(conn)["punkte"]
+    zeilen = []
+    for uid, w in db.saison_werte(gid, conn.service_id, von, bis).items():
+        summe = w["kills"] * p["kills"] + w["minuten"] * p["stunden"] // 60 + w["aufgaben"] * p["aufgaben"]
+        if summe > 0:
+            zeilen.append({"uid": uid, "punkte": summe, "kills": w["kills"], "stunden": w["minuten"] // 60, "aufgaben": w["aufgaben"]})
+    zeilen.sort(key=lambda z: (-z["punkte"], -z["kills"], z["uid"]))
+    return [{**z, "platz": i} for i, z in enumerate(zeilen, 1)]
+
+
+def _com_name(gid: int, uid: int) -> str:
+    """Anzeigename: Discord-Mitglied, sonst der verknuepfte Ingame-Name."""
+    guild = bot.get_guild(gid) if bot is not None else None
+    m = guild.get_member(uid) if guild is not None else None
+    if m is not None:
+        return str(m.display_name)
+    links = db.get_links_by_user(gid, uid)
+    return str(links[0]["ingame_name"]) if links else "?"
+
+
+async def _nachlauf_eins(conn: ServerConnection, z: Dict[str, Any]) -> bool:
+    """Einen Auftrag ausfuehren. False = spaeter noch einmal."""
+    gid, d = int(z["guild_id"]), json.loads(z["daten"])
+    if gid not in conn.guild_ids:
+        return True                                             # Zuordnung aufgehoben: hier ist nichts mehr zu tun
+    if z["art"] == "feed":
+        _ok, grund = await _post_feed(gid, "community", discord.Embed.from_dict(d["embed"]), service_id=conn.service_id)
+        return grund != "discord_http_error"
+    if z["art"] == "turnier":
+        t = db.community_zeile("turniere", d["id"], conn.service_id, gid)
+        return t is None or await _turnier_nachricht(conn, t, discord.Embed.from_dict(d["embed"]))
+    guild = bot.get_guild(gid)
+    if guild is None:
+        return False
+    if z["art"] == "rolle_weg":
+        return await _rolle_nehmen(guild, int(d["uid"]), int(d["rolle"]), d["grund"]) != "fehler"
+    problem = await _rolle_geben(guild, int(d["uid"]), int(d["rolle"]), d["grund"])
+    if problem is not None:
+        log.warning(f"[COMMUNITY] Rolle {d['rolle']} für {d['uid']}: {problem[0]}")
+    return problem is None
+
+
+async def _nachlauf_takt(conn: ServerConnection, jetzt: float) -> None:
+    for z in db.nachlauf_holen(conn.service_id, jetzt):
+        try:
+            fertig = await _nachlauf_eins(conn, z)
+        except Exception as e:  # noqa: BLE001 - Netzfehler: bleibt stehen und kommt wieder dran
+            log.warning(f"[COMMUNITY] Nachlauf {z['id']} ({z['art']}): {type(e).__name__}")
+            fertig = False
+        if not fertig and z["versuche"] >= 9:                   # rund 17 Stunden lang versucht
+            log.error(f"[COMMUNITY] Nachlauf {z['id']} ({z['art']}) für {conn.service_id} aufgegeben")
+            fertig = True
+        if fertig:
+            db.nachlauf_fertig(z["id"])
+
+
+def _com_podest(conn: ServerConnection, gid: int, zeilen: List[Dict[str, Any]], wert: Callable[[Dict[str, Any]], str]) -> str:
+    platz = ("🥇", "🥈", "🥉")
+    return "\n".join(f"{platz[i] if i < 3 else f'`{i + 1}.`'} <@{z['uid']}> · {wert(z)}" for i, z in enumerate(zeilen))
+
+
+async def _saison_takt(conn: ServerConnection, jetzt: float) -> None:
+    """Vormonat abschliessen: eine Stunde nach dem Monatswechsel, damit die letzten Sitzungen gebucht sind."""
+    e = _saison_einstellungen(conn)
+    if not e["enabled"]:
+        return
+    _key, von_jetzt, _bis = _aufgaben_zeitraum("monat", jetzt)
+    if jetzt - von_jetzt < 3600:
+        return
+    key, von, bis = _aufgaben_zeitraum("monat", von_jetzt - 1)
+    if key < e.get("ab", "9999-99"):
+        return                                                  # die Saison lief in dem Monat noch nicht
+    for gid in conn.guild_ids:
+        if db.saison_fertig(gid, conn.service_id, key):
+            continue
+        sieger = (await _dash_run(_saison_rangliste, conn, gid, von, bis))[:len(e["preise"])]
+        rollen = {z["platz"]: int(e["preise"][z["platz"] - 1]["role_id"] or 0) for z in sieger}
+        bekommt = {(z["uid"], rollen[z["platz"]]) for z in sieger if rollen[z["platz"]]}
+        frueher = db.saison_sieger(gid, conn.service_id, 36)
+        # Wanderpokal: die Rollen der letzten Saison erst alle nehmen, dann alle geben - wer eine davon wieder gewinnt, behaelt sie.
+        weg = {(z["user_id"], z["role_id"]) for z in frueher if z["role_id"] and z["saison"] == frueher[0]["saison"]} - bekommt if sieger else set()
+        auftraege: List[Tuple[str, Dict[str, Any]]] = [(art, {"uid": u, "rolle": r, "grund": "Saison"}) for art, paare in (("rolle_weg", weg), ("rolle", bekommt))
+                                                       for u, r in sorted(paare)]
+        embed = discord.Embed(title=_ft(conn, f"🏆 SAISON {key} BEENDET", f"🏆 SEASON {key} FINISHED"), color=0xF1C40F,
+                              description=_com_podest(conn, gid, sieger, lambda z: f"**{z['punkte']}** " + _ft(conn, "Punkte", "points") + (
+                                  f" · +{_fmt_money(e['preise'][z['platz'] - 1]['geld'], conn)}" if e["preise"][z["platz"] - 1]["geld"] else "")))
+        embed.set_footer(text=_ft(conn, "Die neue Saison läuft schon.", "The new season has already started."))
+        if sieger:
+            auftraege.append(("feed", {"embed": embed.to_dict()}))
+        if db.saison_abschliessen(gid, conn.service_id, key, [(z["platz"], z["uid"], z["punkte"], e["preise"][z["platz"] - 1]["geld"]) for z in sieger],
+                                  jetzt, rollen, auftraege):
+            await _nachlauf_takt(conn, jetzt)
+
+
+# ── Abzeichen ──
+def _abzeichen_pruefen(roh: Any) -> Union[Dict[str, Any], str]:
+    rollen = roh.get("rollen") if isinstance(roh, dict) else None
+    if not isinstance(roh, dict) or not isinstance(roh.get("enabled"), bool) or not isinstance(rollen, dict):
+        return "Ungültige Angabe."
+    aus = {}
+    for key, *_rest in _ABZEICHEN:
+        r = rollen.get(key)
+        if r in (None, ""):
+            continue
+        if not isinstance(r, str) or not re.fullmatch(r"\d{1,20}", r):
+            return "Ungültige Rolle."
+        aus[key] = r
+    return {"enabled": roh["enabled"], "pve": roh.get("pve") is True, "rollen": aus}
+
+
+def _abzeichen_einstellungen(conn: ServerConnection) -> Dict[str, Any]:
+    e = _abzeichen_pruefen(conn.get("abzeichen"))
+    return e if isinstance(e, dict) else {"enabled": False, "pve": False, "rollen": {}}
+
+
+def _abzeichen_gilt(art: str, pve: bool) -> bool:
+    """Kills nur auf PvP-, Bauen und Flaggen nur auf PvE-Servern; alles andere ueberall."""
+    return art not in (("kills", "weit") if pve else ("bauen", "flagge"))
+
+
+def _abzeichen_liste(conn: ServerConnection) -> List[Tuple[str, str, int, str, str, str]]:
+    pve = _abzeichen_einstellungen(conn)["pve"]
+    return [a for a in _ABZEICHEN if _abzeichen_gilt(a[1], pve)]
+
+
+async def _abzeichen_vergeben(conn: ServerConnection, gid: int, uid: int, namen: List[str], jetzt: float) -> List[str]:
+    """Neu verdiente Abzeichen eintragen, Rollen geben und EINE Nachricht schicken."""
+    werte = await _dash_run(db.abzeichen_werte, gid, conn.service_id, uid, namen)
+    hat = db.abzeichen_von(gid, conn.service_id, uid)
+    rollen = _abzeichen_einstellungen(conn)["rollen"]
+    neu = [a for a in _abzeichen_liste(conn) if a[0] not in hat and werte[a[1]] >= a[2] and db.abzeichen_geben(gid, conn.service_id, uid, a[0], jetzt, rollen.get(a[0]))]
+    if not neu:
+        return []
+    await _nachlauf_takt(conn, jetzt)
+    en = _dm_englisch(uid, conn)
+    _hintergrund(_spieler_dm(uid, discord.Embed(
+        title="🏅 New badge" if en else "🏅 Neues Abzeichen", color=0xF1C40F,
+        description="\n".join(f"**{a[5] if en else a[4]}**" for a in neu) + (f"\n\nOn **{conn.name}**" if en else f"\n\nAuf **{conn.name}**"))))
+    return [a[0] for a in neu]
+
+
+async def _abzeichen_takt(conn: ServerConnection, jetzt: float) -> None:
+    if not _abzeichen_einstellungen(conn)["enabled"]:
+        return
+    aktiv = await _dash_run(db.heute_aktiv, conn.service_id, jetzt)
+    for gid in conn.guild_ids:
+        for uid, namen in db.links_der_guild(gid).items():
+            if any(n.lower() in aktiv for n in namen):
+                await _abzeichen_vergeben(conn, gid, uid, namen, jetzt)
+
+
+# ── Turniere ──
+def _turnier_pruefen(conn: ServerConnection, roh: Dict[str, Any], jetzt: float) -> Union[Tuple[str, Dict[str, Any], float, float], str]:
+    name = _com_text(roh.get("name"), 2, 60)
+    if name is None:
+        return "Der Name muss 2 bis 60 Zeichen haben."
+    if roh.get("wertung") not in _TURNIER_WERTUNG:
+        return "Unbekannte Wertung."
+    start, ende = roh.get("start"), roh.get("ende")
+    if not all(_com_ganz(v, 0, 10 ** 11) for v in (start, ende)) or not jetzt - 300 <= start <= jetzt + 90 * 86400:
+        return "Der Beginn muss in den nächsten 90 Tagen liegen."
+    if not 600 <= ende - max(start, jetzt) or ende - start > 31 * 86400:
+        return "Ein Turnier dauert mindestens 10 Minuten und höchstens 31 Tage."
+    preise = _com_preise_pruefen(roh.get("preise"))
+    if isinstance(preise, str):
+        return preise
+    d: Dict[str, Any] = {"wertung": roh["wertung"], "preise": preise}
+    # Dieselben Zusatzbedingungen wie bei den Aufgaben (Ort, Waffe, Mindestentfernung).
+    probe = _aufgaben_pruefen({"enabled": False, "aufgaben": [{"typ": "kills", "ziel": 1, "belohnung": 1, **{
+        k: roh.get(k) for k in ("ort", "waffe", "meter")}}]})
+    if isinstance(probe, str):
+        return probe.split(": ", 1)[-1]
+    d.update({k: v for k, v in probe["aufgaben"][0].items() if k in ("ort", "waffe", "meter")})
+    kanal = roh.get("channel_id")
+    if kanal not in (None, ""):
+        if not isinstance(kanal, str) or not re.fullmatch(r"\d{1,20}", kanal):
+            return "Ungültige Channel-ID."
+        d["channel_id"] = kanal
+    return name, d, float(start), float(ende)
+
+
+def _turnier_stand(conn: ServerConnection, t: Dict[str, Any], jetzt: float) -> List[Dict[str, Any]]:
+    """Rangliste: Wert je Konto; bei Gleichstand liegt vorn, wer ihn zuerst erreicht hat."""
+    d = json.loads(t["daten"]) if isinstance(t["daten"], str) else t["daten"]
+    von_name = {n.lower(): u for u, namen in db.links_der_guild(int(t["guild_id"])).items() for n in namen}
+    waffe, stand, opfer = str(d.get("waffe") or "").lower(), {}, set()
+    for killer, victim, weite, w, ort, ts in db.turnier_kills(t["service_id"], float(t["start"]), min(float(t["ende"]), jetzt)):
+        uid = von_name.get(killer)
+        if uid is None or von_name.get(victim) == uid or weite < d.get("meter", 0) or waffe not in w or d.get("ort") not in (None, ort):
+            continue
+        if d["wertung"] == "opfer":
+            if (uid, victim) in opfer:
+                continue
+            opfer.add((uid, victim))
+        alt = stand.get(uid, (0, 0.0))
+        neu = int(weite) if d["wertung"] == "weit" else alt[0] + 1
+        if neu > alt[0]:
+            stand[uid] = (neu, ts)
+    zeilen = sorted(({"uid": str(u), "wert": w, "ts": ts} for u, (w, ts) in stand.items()), key=lambda z: (-z["wert"], z["ts"]))
+    return [{**z, "platz": i} for i, z in enumerate(zeilen, 1)]
+
+
+def _turnier_regel(d: Dict[str, Any], en: bool) -> str:
+    if d["wertung"] == "weit":
+        zusatz = (f" nahe {d['ort']}" if d.get("ort") else "") + (f" mit {d['waffe']}" if d.get("waffe") else "")
+        zusatz_en = (f" with {d['waffe']}" if d.get("waffe") else "") + (f" near {d['ort']}" if d.get("ort") else "")
+        return "Longest kill" + zusatz_en if en else "Weitester Kill" + zusatz
+    satz = _aufgabe_satz({**d, "typ": d["wertung"], "ziel": 2, "zeitraum": "tag"}, en)
+    if en:
+        return satz.replace("Get 2 kills", "Most kills").replace("Kill 2 different players", "Most different players killed")
+    return satz.replace("2 Kills", "Die meisten Kills").replace("2 verschiedene Spieler", "Die meisten verschiedenen Spieler").replace(" erzielen", "").replace(" töten", "")
+
+
+def _turnier_wert(d: Dict[str, Any], wert: int) -> str:
+    return f"**{wert}** m" if d["wertung"] == "weit" else f"**{wert}** " + ("Kill" if wert == 1 else "Kills")
+
+
+def _turnier_embed(conn: ServerConnection, t: Dict[str, Any], stand: List[Dict[str, Any]], beendet: bool) -> discord.Embed:
+    d = json.loads(t["daten"])
+    kopf = (_ft(conn, "🏁 TURNIER BEENDET", "🏁 TOURNAMENT FINISHED") if beendet else _ft(conn, "🏁 TURNIER LÄUFT", "🏁 TOURNAMENT RUNNING"))
+    e = discord.Embed(title=kopf, color=0xF1C40F if beendet else 0x2ECC71,
+                      description=f"**{discord.utils.escape_markdown(t['name'])}**\n{_turnier_regel(d, _feed_sprache(conn) == 'en')}")
+    e.add_field(name=_ft(conn, "Rangliste", "Ranking"), inline=False, value=_com_podest(conn, int(t["guild_id"]), stand[:3 if beendet else 10], lambda z: _turnier_wert(d, z["wert"]))
+                or _ft(conn, "Noch keine Wertung.", "No scores yet."))
+    preise = [f"{('🥇', '🥈', '🥉')[i]} {_fmt_money(p['geld'], conn)}" for i, p in enumerate(d["preise"]) if p["geld"]]
+    if preise:
+        e.add_field(name=_ft(conn, "Preise", "Prizes"), value=" · ".join(preise), inline=False)
+    if not beendet:
+        e.add_field(name=_ft(conn, "Endet", "Ends"), value=f"<t:{int(t['ende'])}:R>", inline=True)
+        e.set_footer(text=_ft(conn, "Gewertet wird, wer mit /link verknüpft ist.", "Only players linked with /link are scored."))
+    return e
+
+
+_COM_LETZTE_NACHRICHT: Dict[int, str] = {}         # Turnier-Id -> Inhalt der letzten Bearbeitung (spart Aufrufe bei Discord)
+
+
+async def _turnier_nachricht(conn: ServerConnection, t: Dict[str, Any], embed: discord.Embed) -> bool:
+    """Die eine Live-Nachricht des Turniers anlegen oder bearbeiten. False = hat nicht geklappt."""
+    kanal_id = json.loads(t["daten"]).get("channel_id")
+    if not kanal_id:
+        return True
+    inhalt = json.dumps(embed.to_dict(), sort_keys=True)
+    if _COM_LETZTE_NACHRICHT.get(t["id"]) == inhalt:
+        return True
+    try:
+        kanal = await bot._resolve_channel(int(kanal_id))
+        if kanal is None:
+            return False
+        fertig = _mit_symbolen(embed)
+        if t["message_id"]:
+            await kanal.get_partial_message(int(t["message_id"])).edit(embed=fertig)
+        else:
+            m = await kanal.send(embed=fertig)
+            db.community_setzen("turniere", t["id"], message_id=int(m.id))
+        _COM_LETZTE_NACHRICHT[t["id"]] = inhalt
+        return True
+    except discord.NotFound:                                    # Nachricht geloescht: beim naechsten Mal neu posten
+        db.community_setzen("turniere", t["id"], message_id=None)
+    except discord.Forbidden:                                   # erst wieder versuchen, wenn sich der Stand aendert - nicht jede Minute
+        _COM_LETZTE_NACHRICHT[t["id"]] = inhalt
+        log.warning(f"[COMMUNITY] Turnier-Nachricht {t['id']}: keine Berechtigung im Channel")
+    except Exception as e:  # noqa: BLE001 - auch Verbindungsabbrueche
+        log.warning(f"[COMMUNITY] Turnier-Nachricht {t['id']}: {type(e).__name__}")
+    return False
+
+
+async def _turnier_schritt(conn: ServerConnection, gid: int, t: Dict[str, Any], jetzt: float) -> None:
+    if t["status"] == "geplant":
+        if float(t["start"]) > jetzt or not db.community_setzen("turniere", t["id"], nur_status="geplant", status="laeuft"):
+            return
+        t["status"] = "laeuft"
+    stand = await _dash_run(_turnier_stand, conn, t, jetzt)
+    if float(t["ende"]) > jetzt:
+        await _turnier_nachricht(conn, t, _turnier_embed(conn, t, stand, False))
+        return
+    d = json.loads(t["daten"])
+    sieger, embed = stand[:len(d["preise"])], _turnier_embed(conn, t, stand, True).to_dict()
+    preis = lambda z: d["preise"][z["platz"] - 1]  # noqa: E731
+    auftraege = [("turnier", {"id": t["id"], "embed": embed}), ("feed", {"embed": embed})] + [
+        ("rolle", {"uid": int(z["uid"]), "rolle": int(preis(z)["role_id"]), "grund": "Turnier"}) for z in sieger if preis(z)["role_id"]]
+    if db.turnier_beenden(t["id"], gid, [{**z, "name": _com_name(gid, int(z["uid"]))} for z in stand[:10]],
+                          [(int(z["uid"]), preis(z)["geld"]) for z in sieger if preis(z)["geld"]], conn.service_id, auftraege, jetzt):
+        _COM_LETZTE_NACHRICHT.pop(t["id"], None)
+        await _nachlauf_takt(conn, jetzt)
+        _COM_LETZTE_NACHRICHT.pop(t["id"], None)
+
+
+async def _com_je_zeile(conn: ServerConnection, tabelle: str, status: Tuple[str, ...], jetzt: float,
+                        schritt: Callable[[ServerConnection, int, Dict[str, Any], float], Any]) -> None:
+    """Jede Zeile fuer sich: eine kaputte haelt keine andere auf."""
+    for gid in conn.guild_ids:
+        for z in db.community_zeilen(tabelle, conn.service_id, gid, status, 200):
+            try:
+                await schritt(conn, gid, z, jetzt)
+            except Exception as e:  # noqa: BLE001
+                log.error(f"[COMMUNITY] {tabelle} {z['id']} ({conn.service_id}): {type(e).__name__}: {e}")
+
+
+async def _turniere_takt(conn: ServerConnection, jetzt: float) -> None:
+    await _com_je_zeile(conn, "turniere", ("geplant", "laeuft"), jetzt, _turnier_schritt)
+
+
+# ── Auktionen ──
+def _auktion_embed(conn: ServerConnection, a: Dict[str, Any], art: str) -> discord.Embed:
+    titel = {"neu": ("🔨 NEUE AUKTION", "🔨 NEW AUCTION"), "ende": ("🔨 AUKTION BEENDET", "🔨 AUCTION FINISHED")}[art]
+    e = discord.Embed(title=_ft(conn, *titel), color=0x9B59B6, description=f"**{a['menge']}× {discord.utils.escape_markdown(a['name'])}**" if a["menge"] > 1
+                      else f"**{discord.utils.escape_markdown(a['name'])}**")
+    if art == "neu":
+        e.add_field(name=_ft(conn, "Startgebot", "Starting bid"), value=_fmt_money(a["startgebot"], conn), inline=True)
+        e.add_field(name=_ft(conn, "Endet", "Ends"), value=f"<t:{int(a['ende'])}:R>", inline=True)
+        e.set_footer(text=_ft(conn, "Bieten im Spielerbereich unter Auktionen.", "Bid in the player area under Auctions."))
+    elif a["bieter"]:
+        e.add_field(name=_ft(conn, "Gewinner", "Winner"), value=f"<@{a['bieter']}>", inline=True)
+        e.add_field(name=_ft(conn, "Preis", "Price"), value=_fmt_money(a["gebot"], conn), inline=True)
+    else:
+        e.add_field(name=_ft(conn, "Ergebnis", "Result"), value=_ft(conn, "Niemand hat geboten.", "Nobody placed a bid."), inline=False)
+    return e
+
+
+async def _auktion_schritt(conn: ServerConnection, gid: int, a: Dict[str, Any], jetzt: float) -> None:
+    fertig = db.auktion_schliessen(a["id"], jetzt) if float(a["ende"]) <= jetzt else None
+    if fertig is None:
+        return
+    if fertig["bieter"]:
+        en = _dm_englisch(fertig["bieter"], conn)
+        _hintergrund(_spieler_dm(fertig["bieter"], discord.Embed(
+            title="🔨 You won the auction" if en else "🔨 Du hast die Auktion gewonnen", color=0x9B59B6,
+            description=f"**{fertig['menge']}× {discord.utils.escape_markdown(fertig['name'])}** · {_fmt_money(fertig['gebot'], conn)}\n" + (
+                "Claim it in the player area or with `/claim wheel prize` – you choose where it spawns." if en else
+                "Löse es im Spielerbereich oder mit `/claim wheel prize` ein – du wählst, wo es spawnt."))))
+    await _post_feed(gid, "community", _auktion_embed(conn, fertig, "ende"), service_id=conn.service_id)
+
+
+async def _auktionen_takt(conn: ServerConnection, jetzt: float) -> None:
+    await _com_je_zeile(conn, "auktionen", ("laeuft",), jetzt, _auktion_schritt)
+
+
+def _auktionen_verwaist_erstatten(jetzt: float) -> None:
+    """Der Server ist weg oder gehoert nicht mehr zu diesem Discord: niemand schliesst die Auktion mehr, also Geld zurueck."""
+    for a in db.auktionen_verwaist(jetzt):
+        conn = next((c for c in connections.all() if c.service_id == a["service_id"]), None)
+        if (conn is None or int(a["guild_id"]) not in conn.guild_ids) and db.auktion_schliessen(a["id"], jetzt, abbruch=True) is not None:
+            log.info(f"[COMMUNITY] Auktion {a['id']} ohne zugeordneten Server erstattet")
+
+
+# ── Abstimmungen ──
+def _abstimmung_embed(conn: ServerConnection, a: Dict[str, Any], zahl: Dict[int, int]) -> discord.Embed:
+    optionen, summe, fertig = json.loads(a["optionen"]), sum(zahl.values()), a["status"] != "laeuft"
+    zeilen = []
+    for i, o in enumerate(optionen):
+        n = zahl.get(i, 0)
+        voll = round(10 * n / summe) if summe else 0
+        name = discord.utils.escape_markdown(_karten_anzeige(o) if a["art"] == "karte" else o)
+        zeilen.append(f"{'🏆 ' if fertig and a.get('sieger') == i else ''}**{name}**\n`{'█' * voll}{'░' * (10 - voll)}` {n} ({round(100 * n / summe) if summe else 0} %)")
+    e = discord.Embed(title=_ft(conn, "🗳️ ABSTIMMUNG BEENDET", "🗳️ POLL FINISHED") if fertig else _ft(conn, "🗳️ ABSTIMMUNG", "🗳️ POLL"),
+                      color=0x95A5A6 if fertig else 0x3498DB, description=f"**{discord.utils.escape_markdown(a['frage'])}**\n\n" + "\n".join(zeilen))
+    if not fertig:
+        e.add_field(name=_ft(conn, "Endet", "Ends"), value=f"<t:{int(a['ende'])}:R>", inline=True)
+    return e
+
+
+class AbstimmungKnopf(discord.ui.DynamicItem[discord.ui.Button], template=r"abst:(?P<id>\d+):(?P<nr>\d+)"):
+    """Ein Knopf je Antwort. Die Nummern stehen in der custom_id, deshalb ueberlebt er jeden Neustart des Bots."""
+
+    def __init__(self, id_: int, nr: int, text: str = "?"):
+        super().__init__(discord.ui.Button(label=text[:80], style=discord.ButtonStyle.primary, custom_id=f"abst:{id_}:{nr}", row=nr // 5))
+        self.id_, self.nr = id_, nr
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match: "re.Match[str]") -> "AbstimmungKnopf":
+        return cls(int(match["id"]), int(match["nr"]), str(item.label or "?"))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        gid = int(interaction.guild_id or 0)
+        if not db.abstimmen(self.id_, gid, interaction.user.id, self.nr, time.time()):
+            await interaction.response.send_message(_t(interaction, "❌ Diese Abstimmung ist beendet.", "❌ This poll has ended."), ephemeral=True)
+            return
+        gefunden = next(((c, a) for c in connections.all_for_guild(str(gid))
+                         for a in [db.community_zeile("abstimmungen", self.id_, c.service_id, gid)] if a), None)
+        if gefunden is None:
+            await interaction.response.defer()
+            return
+        conn, a = gefunden
+        await interaction.response.edit_message(embed=_mit_symbolen(_abstimmung_embed(conn, a, db.stimmen_stand(self.id_)[0])))
+        await interaction.followup.send(_t(interaction, "✅ Deine Stimme zählt. Bis zum Ende kannst du sie ändern.",
+                                           "✅ Your vote counts. You can change it until the end."), ephemeral=True)
+
+
+def _abstimmung_view(a: Dict[str, Any]) -> discord.ui.View:
+    v = discord.ui.View(timeout=None)
+    for i, o in enumerate(json.loads(a["optionen"])):
+        v.add_item(AbstimmungKnopf(a["id"], i, _karten_anzeige(o) if a["art"] == "karte" else o))
+    return v
+
+
+async def _abstimmung_nachricht(conn: ServerConnection, a: Dict[str, Any]) -> bool:
+    if not a["channel_id"]:
+        return False
+    knoepfe = {"view": _abstimmung_view(a)} if a["status"] == "laeuft" else {}
+    try:
+        kanal = await bot._resolve_channel(int(a["channel_id"]))
+        if kanal is None:
+            return False
+        embed = _mit_symbolen(_abstimmung_embed(conn, a, db.stimmen_stand(a["id"])[0]))
+        if a["message_id"]:
+            await kanal.get_partial_message(int(a["message_id"])).edit(embed=embed, **(knoepfe or {"view": None}))
+        else:
+            m = await kanal.send(embed=embed, **knoepfe)
+            db.community_setzen("abstimmungen", a["id"], message_id=int(m.id))
+        return True
+    except Exception as e:  # noqa: BLE001 - auch Verbindungsabbrueche
+        log.warning(f"[COMMUNITY] Abstimmung {a['id']}: {type(e).__name__}")
+        return False
+
+
+_ABSTIMMUNG_WARTET: Set[int] = set()
+
+
+async def _abstimmung_auffrischen(conn: ServerConnection, id_: int, gid: int) -> None:
+    """Nach Stimmen von der Webseite: hoechstens eine Bearbeitung alle paar Sekunden, egal wie viele abstimmen."""
+    if id_ in _ABSTIMMUNG_WARTET:
+        return
+    _ABSTIMMUNG_WARTET.add(id_)
+    try:
+        await asyncio.sleep(3)
+    finally:
+        _ABSTIMMUNG_WARTET.discard(id_)
+    a = db.community_zeile("abstimmungen", id_, conn.service_id, gid)
+    if a is not None and a["status"] == "laeuft":
+        await _abstimmung_nachricht(conn, a)
+
+
+def _kartenwechsel_planen(conn: ServerConnection, karte: str, wann: float, notiz: str) -> None:
+    """Einmaliger Kartenwechsel als Auto-Aufgabe (dort sichtbar und loeschbar): ein Schritt, der praktisch nie weiterspringt."""
+    werte, fehler = _scheduled_task_aus_anfrage({"task": "map_rotation", "steps": [{"map": karte, "dauer": _ROTATION_MAX_DAUER}],
+                                                 "initial_execution": wann, "note": notiz, "channel_ignore": True, "ankuendigung": True})
+    if werte is None:
+        raise ValueError(fehler)
+    alle = _scheduled_tasks(conn)
+    alle[:] = [t for t in alle if not (isinstance(t, dict) and t.get("quelle") == "abstimmung")]
+    alle.append({**werte, "id": _naechste_scheduled_task_id(conn), "next_execution": wann, "step_index": 0, "fehlversuche": 0, "quelle": "abstimmung"})
+    _scheduled_tasks_save(conn)
+
+
+def _karten_plan_aktiv(conn: ServerConnection) -> bool:
+    return any(isinstance(t, dict) and t.get("task") == "map_rotation" and t.get("quelle") != "abstimmung" for t in _scheduled_tasks(conn))
+
+
+async def _abstimmung_schliessen(conn: ServerConnection, a: Dict[str, Any], jetzt: float) -> None:
+    zahl, _w = db.stimmen_stand(a["id"])
+    beste = max(zahl.values(), default=0)
+    vorn = [i for i, n in sorted(zahl.items()) if n == beste]
+    sieger = vorn[0] if len(vorn) == 1 else None                # Gleichstand oder keine Stimme: niemand gewinnt
+    if not db.community_setzen("abstimmungen", a["id"], nur_status="laeuft", status="beendet", sieger=sieger):
+        return
+    a = {**a, "status": "beendet", "sieger": sieger}
+    text = None
+    if a["art"] == "karte" and a["wechsel"] and sieger is not None:
+        karte = json.loads(a["optionen"])[sieger]
+        if karte == _canonical_map_name(_aktuelle_karte(conn)):
+            text = _ft(conn, f"Die Karte bleibt: **{_karten_anzeige(karte)}**.", f"The map stays: **{_karten_anzeige(karte)}**.")
+        elif _karten_plan_aktiv(conn):
+            text = _ft(conn, "Es gibt schon einen Kartenplan, deshalb wechselt nichts automatisch.", "A map schedule already exists, so nothing changes automatically.")
+        else:
+            wann = jetzt + a["wechsel"] * 60
+            _kartenwechsel_planen(conn, karte, wann, f"Abstimmung #{a['id']}")
+            text = _ft(conn, f"Kartenwechsel zu **{_karten_anzeige(karte)}** <t:{int(wann)}:R>.", f"Map change to **{_karten_anzeige(karte)}** <t:{int(wann)}:R>.")
+    await _abstimmung_nachricht(conn, a)
+    if a["channel_id"] and (text or sieger is not None):
+        gewinner = "" if sieger is None else json.loads(a["optionen"])[sieger]
+        gewinner = _karten_anzeige(gewinner) if a["art"] == "karte" else gewinner
+        try:
+            kanal = await bot._resolve_channel(int(a["channel_id"]))
+            if kanal is not None:
+                await kanal.send(embed=_mit_symbolen(discord.Embed(
+                    title=_ft(conn, "🗳️ ERGEBNIS", "🗳️ RESULT"), color=0x2ECC71,
+                    description=f"{discord.utils.escape_markdown(a['frage'])}\n🏆 **{discord.utils.escape_markdown(gewinner)}**" + (f"\n\n{text}" if text else ""))))
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"[COMMUNITY] Ergebnis {a['id']}: {type(e).__name__}")
+
+
+async def _abstimmungen_takt(conn: ServerConnection, jetzt: float) -> None:
+    async def schritt(c: ServerConnection, _gid: int, a: Dict[str, Any], t: float) -> None:
+        if float(a["ende"]) <= t:
+            await _abstimmung_schliessen(c, a, t)
+    await _com_je_zeile(conn, "abstimmungen", ("laeuft",), jetzt, schritt)
+
+
+async def _community_takt(conn: ServerConnection, jetzt: float, abzeichen: bool) -> None:
+    """Jeder Teil fuer sich: ein Fehler bei den Turnieren haelt keine Auktion auf."""
+    for teil in (_nachlauf_takt, _saison_takt, _turniere_takt, _auktionen_takt, _abstimmungen_takt) + ((_abzeichen_takt,) if abzeichen else ()):
+        try:
+            await teil(conn, jetzt)
+        except Exception as e:  # noqa: BLE001
+            log.error(f"[COMMUNITY] {teil.__name__} ({conn.service_id}): {type(e).__name__}: {e}")
+
+
+# ── Dashboard: Community-Seite ──
+async def _com_zugang(request: web.Request, recht: str, takt: Optional[str] = None) -> Tuple[Any, int, Optional[web.Response]]:
+    """(Server, Guild, Fehler). Gearbeitet wird auf der in der Sitzung gewaehlten Guild."""
+    conn, denied = _session_conn(request)
+    if denied is None:
+        denied = await _dash_gate(request, conn, "community", recht)
+    if denied is None and takt:
+        denied = _dash_rate_limited(request, takt, 2)
+    if denied is not None:
+        return None, 0, denied
+    gid = _mgmt_sicht(request, conn).guild_id
+    if gid is None:
+        return None, 0, err("Keinem Discord-Server zugeordnet.", 409)
+    return conn, int(gid), None
+
+
+def _com_kanal_pruefen(gid: int, kanal: Any) -> Optional[web.Response]:
+    if kanal in (None, ""):
+        return None
+    if not str(kanal).isdigit():
+        return err("Ungültige Channel-ID.")
+    fremd = _kanal_gehoert_guild(gid, int(kanal))
+    if fremd is None and not hasattr(bot.get_guild(gid).get_channel(int(kanal)), "send"):
+        return err("In diesen Channel kann der Bot nicht schreiben. Bitte einen Textchannel wählen.")       # Kategorie oder Forum
+    return fremd
+
+
+def _rolle_mit_macht(conn: ServerConnection, role: Any) -> bool:
+    """Gibt diese Rolle Rechte im Dashboard, bei den Bot-Befehlen oder auf dem Discord-Server?"""
+    rid = str(getattr(role, "id", ""))
+    if any((perms or {}).get("role:" + rid) for perms in (_dash_perms_of(conn), _subcmd_perms_of(conn))):
+        return True
+    if any(rid in {str(r) for r in (conn.get(k) or [])} for k in ("admin_role_ids", "economy_admin_role_ids")):
+        return True
+    rechte = getattr(role, "permissions", None)
+    return any(getattr(rechte, k, False) is True for k in ("administrator", "manage_guild", "manage_roles", "manage_channels", "manage_webhooks",
+                                                           "ban_members", "kick_members", "moderate_members", "manage_messages"))
+
+
+def _com_rollen_pruefen(request: web.Request, conn: ServerConnection, gid: int, rollen: Iterable[Any]) -> Optional[str]:
+    """Darf der Bot die Rollen vergeben? Rollen mit Rechten darf nur der Eigentuemer als Preis setzen, sonst holt sich ein Gast mehr
+    Rechte, indem er das Abzeichen selbst verdient."""
+    guild, gast = bot.get_guild(gid), _nur_besitzer(request, conn, "") is not None
+    for r in rollen:
+        if r and guild is not None:
+            role = guild.get_role(int(r))
+            problem = _rolle_vergebbar(guild, role)
+            if problem is not None:
+                return problem[0]
+            if gast and _rolle_mit_macht(conn, role):
+                return "Diese Rolle hat besondere Rechte. Nur der Server-Eigentümer kann sie als Preis einstellen."
+    return None
+
+
+def _turnier_view(conn: ServerConnection, t: Dict[str, Any], jetzt: float, en: bool) -> Dict[str, Any]:
+    d, gid = json.loads(t["daten"]), int(t["guild_id"])
+    if t["status"] == "beendet":
+        stand = json.loads(t["ergebnis"] or "[]")
+    elif t["status"] == "laeuft":
+        stand = [{**z, "name": _com_name(gid, int(z["uid"]))} for z in _turnier_stand(conn, t, jetzt)[:10]]
+    else:
+        stand = []
+    return {"id": t["id"], "name": t["name"], "status": t["status"], "start": t["start"], "ende": t["ende"], "regel": _turnier_regel(d, en),
+            "wertung": d["wertung"], "preise": [{"geld_text": _spieler_geld(conn, p["geld"]) if p["geld"] else "", "rolle": bool(p["role_id"])} for p in d["preise"]],
+            "stand": [{"platz": z["platz"], "name": z["name"], "uid": z["uid"], "wert": z["wert"]} for z in stand]}
+
+
+def _auktion_view(conn: ServerConnection, a: Dict[str, Any], uid: int = 0) -> Dict[str, Any]:
+    mindest = a["gebot"] + a["schritt"] if a["bieter"] else a["startgebot"]
+    return {"id": a["id"], "name": a["name"], "menge": a["menge"], "inhalt": _inhalt_gruppiert(json.loads(a["klassen"])), "status": a["status"], "ende": a["ende"],
+            "gebot": a["gebot"], "gebot_text": _spieler_geld(conn, a["gebot"]) if a["bieter"] else None, "gebote": a["gebote"], "fuehrt": a["bieter_name"] if a["bieter"] else None,
+            "ich": bool(uid) and a["bieter"] == uid, "mindest": mindest, "mindest_text": _spieler_geld(conn, mindest)}
+
+
+def _abstimmung_dict(a: Dict[str, Any], uid: int = 0) -> Dict[str, Any]:
+    zahl, wahl = db.stimmen_stand(a["id"], uid)
+    return {"id": a["id"], "frage": a["frage"], "art": a["art"], "status": a["status"], "ende": a["ende"], "sieger": a["sieger"], "wechsel": a["wechsel"],
+            "wahl": wahl, "summe": sum(zahl.values()),
+            "optionen": [{"text": _karten_anzeige(o) if a["art"] == "karte" else o, "stimmen": zahl.get(i, 0)} for i, o in enumerate(json.loads(a["optionen"]))]}
+
+
+async def api_community(request: web.Request) -> web.Response:
+    conn, gid, denied = await _com_zugang(request, "view")
+    if denied is not None:
+        return denied
+    jetzt, sid, en = time.time(), conn.service_id, request.query.get("lang") == "en"
+    saison = _saison_einstellungen(conn)
+    key, von, bis = _aufgaben_zeitraum("monat", jetzt)
+    rang = (await _dash_run(_saison_rangliste, conn, gid, von, bis))[:10] if saison["enabled"] else []
+    turniere = db.community_zeilen("turniere", sid, gid, limit=20)
+    karte_ok = await _dash_gate(request, conn, "map", "view") is None          # Positionen nur fuer die, die auch die Karte sehen duerfen
+
+    def kontext(m: Dict[str, Any]) -> Dict[str, Any]:
+        k = json.loads(m["kontext"])
+        return k if karte_ok and not _position_privat(conn, m["spieler"]) else {**k, "position": None}
+    return ok({
+        "saison": {**saison, "key": key, "bis": bis, "stand": [{**z, "uid": str(z["uid"]), "name": _com_name(gid, z["uid"])} for z in rang],
+                   "sieger": [{**z, "user_id": str(z["user_id"]), "name": _com_name(gid, z["user_id"])} for z in db.saison_sieger(gid, sid)]},
+        "abzeichen": {**_abzeichen_einstellungen(conn), "liste": [{"key": a[0], "art": a[1], "ziel": a[2], "symbol": a[3], "de": a[4], "en": a[5],
+                      "pvp": _abzeichen_gilt(a[1], False), "pve": _abzeichen_gilt(a[1], True)} for a in _ABZEICHEN]},
+        "turniere": [await _dash_run(_turnier_view, conn, t, jetzt, en) for t in turniere],
+        "auktionen": [_auktion_view(conn, a) for a in db.community_zeilen("auktionen", sid, gid, limit=20)],
+        "abstimmungen": [_abstimmung_dict(a) for a in db.community_zeilen("abstimmungen", sid, gid, limit=20)],
+        "meldungen": [{**{k: m[k] for k in ("id", "user_name", "spieler", "grund", "text", "ts", "status", "bearbeiter", "notiz")}, "user_id": str(m["user_id"]),
+                       "kontext": kontext(m)} for m in db.community_zeilen("meldungen", sid, gid, limit=100)],
+        "orte": _aufgaben_orte(_aktuelle_karte(conn)), "waffen": list(dict.fromkeys(db.kill_waffen(sid) + list(_AUFGABEN_WAFFEN))),
+        "karten": [{"key": k, "name": _karten_anzeige(k)} for k in _KARTEN_AUSWAHL], "karte": _canonical_map_name(_aktuelle_karte(conn)),
+        "kartenplan": _karten_plan_aktiv(conn),
+        "items": sorted((str(it.get("name")) for it in (conn.catalog.items if conn.catalog is not None else []) if _item_classnames(it)), key=str.lower)[:2000]})
+
+
+async def api_community_einstellungen(request: web.Request) -> web.Response:
+    """Saison oder Abzeichen speichern."""
+    teil = request.match_info["teil"]
+    conn, gid, denied = await _com_zugang(request, "edit", f"community.{teil}")
+    if denied is None:
+        denied = await _dash_gate(request, conn, "economy", "edit")            # Preisgeld ist Spielgeld; „Bearbeiten“ allein gilt den Meldungen
+    if denied is not None:
+        return denied
+    data = await body(request)
+    neu = _saison_pruefen(data) if teil == "saison" else _abzeichen_pruefen(data)
+    if isinstance(neu, str):
+        return err(neu)
+    problem = _com_rollen_pruefen(request, conn, gid, [p["role_id"] for p in neu["preise"]] if teil == "saison" else neu["rollen"].values())
+    if problem is not None:
+        return err(problem)
+    if teil == "saison":
+        alt = _saison_einstellungen(conn)
+        # Ab wann abgerechnet wird, legt der Server fest: der Monat, in dem die Saison eingeschaltet wurde.
+        neu["ab"] = alt["ab"] if alt["enabled"] and alt.get("ab") else _aufgaben_zeitraum("monat", time.time())[0]
+    _conn_store(conn, teil, neu)
+    return ok(neu)
+
+
+async def api_community_anlegen(request: web.Request) -> web.Response:
+    """Turnier, Auktion oder Abstimmung anlegen."""
+    art = request.match_info["art"]
+    conn, gid, denied = await _com_zugang(request, "create", "community.anlegen")
+    if denied is not None:
+        return denied
+    data, jetzt, sid = await body(request), time.time(), conn.service_id
+    fehler = _com_kanal_pruefen(gid, data.get("channel_id"))
+    if fehler is not None:
+        return fehler
+    if len(db.community_zeilen(art, sid, gid, ("geplant", "laeuft"))) >= 20:
+        return err("Höchstens 20 gleichzeitig.")
+    if art == "turniere":
+        t = _turnier_pruefen(conn, data, jetzt)
+        if isinstance(t, str):
+            return err(t)
+        problem = _com_rollen_pruefen(request, conn, gid, [p["role_id"] for p in t[1]["preise"]])
+        if problem is not None:
+            return err(problem)
+        return ok({"id": db.turnier_anlegen(sid, gid, *t)})
+    ende = data.get("ende")
+    if not _com_ganz(ende, int(jetzt) + 300, int(jetzt) + 31 * 86400):
+        return err("Das Ende muss zwischen 5 Minuten und 31 Tagen in der Zukunft liegen.")
+    if art == "auktionen":
+        it = conn.catalog.find(str(data.get("item") or "")) if conn.catalog is not None else None
+        klassen = _item_classnames(it) if it else []
+        if not klassen or not all(_RAD_KLASSE_RE.fullmatch(k) for k in klassen):
+            return err("Dieses Item gibt es im Shop nicht.")
+        if not _com_ganz(data.get("menge"), 1, _RAD_MAX_MENGE):
+            return err(f"Die Menge muss zwischen 1 und {_RAD_MAX_MENGE} liegen.")
+        if not _com_ganz(data.get("startgebot"), 1, _COM_GELD_MAX) or not _com_ganz(data.get("schritt"), 1, _COM_GELD_MAX):
+            return err("Startgebot und Mindestschritt müssen mindestens 1 sein.")
+        id_ = db.auktion_anlegen(sid, gid, str(it["name"])[:100], klassen, data["menge"], data["startgebot"], data["schritt"], float(ende), jetzt)
+        gepostet, _g = await _post_feed(gid, "community", _auktion_embed(conn, db.community_zeile("auktionen", id_, sid, gid), "neu"), service_id=sid)
+        return ok({"id": id_, "gepostet": bool(gepostet)})
+    frage, wahl, karte = _com_text(data.get("frage"), 3, 200), data.get("optionen"), data.get("karte") is True
+    if frage is None:
+        return err("Die Frage muss 3 bis 200 Zeichen haben.")
+    if not isinstance(wahl, list) or not 2 <= len(wahl) <= 10:
+        return err("Eine Abstimmung braucht 2 bis 10 Antworten.")
+    optionen = [(_canonical_map_name(str(o)) if karte else _com_text(o, 1, 80)) for o in wahl]
+    if None in optionen or len({str(o).lower() for o in optionen}) != len(optionen):
+        return err("Jede Antwort muss anders sein und 1 bis 80 Zeichen haben.")
+    wechsel = data.get("wechsel", 0) if karte else 0
+    if not _com_ganz(wechsel, 0, 10080):
+        return err("Ungültige Angabe.")
+    if wechsel:
+        denied = await _dash_gate(request, conn, "autotasks", "create") or await _modul_pruefen("auto_tasks.restart_schedule", request, conn)
+        if denied is not None:
+            return denied
+        if _karten_plan_aktiv(conn):
+            return err("Unter Auto-Aufgaben läuft schon ein Kartenwechsel-Plan. Lösche ihn zuerst oder stimme ohne automatischen Wechsel ab.", 409)
+    id_ = db.abstimmung_anlegen(sid, gid, frage, optionen, float(ende), int(data["channel_id"]) if data.get("channel_id") else None,
+                                "karte" if karte else "frei", wechsel)
+    return ok({"id": id_, "gepostet": await _abstimmung_nachricht(conn, db.community_zeile("abstimmungen", id_, sid, gid))})
+
+
+async def api_community_beenden(request: web.Request) -> web.Response:
+    """Turnier abbrechen (ohne Preise), Auktion abbrechen (Geld zurueck) oder Abstimmung sofort auszaehlen."""
+    art, id_ = request.match_info["art"], int(request.match_info["id"])
+    conn, gid, denied = await _com_zugang(request, "delete", "community.beenden")
+    if denied is not None:
+        return denied
+    zeile = db.community_zeile(art, id_, conn.service_id, gid)
+    if zeile is None or zeile["status"] not in ("geplant", "laeuft"):
+        return err("Schon beendet oder nicht gefunden.", 404)
+    if art == "abstimmungen" and zeile["wechsel"]:
+        denied = await _dash_gate(request, conn, "autotasks", "create")        # das Auszaehlen loest den Kartenwechsel aus
+        if denied is not None:
+            return denied
+    if art == "turniere":
+        if not db.community_setzen(art, id_, nur_status=zeile["status"], status="abgebrochen"):
+            return err("Schon beendet oder nicht gefunden.", 404)
+        _COM_LETZTE_NACHRICHT.pop(id_, None)
+        await _turnier_nachricht(conn, zeile, discord.Embed(title=_ft(conn, "🏁 TURNIER ABGEBROCHEN", "🏁 TOURNAMENT CANCELLED"), color=0x95A5A6,
+                                                            description=f"**{discord.utils.escape_markdown(zeile['name'])}**")) if zeile["message_id"] else None
+    elif art == "auktionen":
+        if db.auktion_schliessen(id_, time.time(), abbruch=True) is None:
+            return err("Schon beendet oder nicht gefunden.", 404)
+    else:
+        await _abstimmung_schliessen(conn, zeile, time.time())
+    return ok()
+
+
+async def api_community_meldung(request: web.Request) -> web.Response:
+    conn, gid, denied = await _com_zugang(request, "edit", "community.meldung")
+    if denied is not None:
+        return denied
+    data, id_ = await body(request), int(request.match_info["id"])
+    status, notiz = data.get("status"), re.sub(r"\s+", " ", str(data.get("notiz") or "")).strip()[:500]
+    if status not in ("offen", "erledigt"):
+        return err("Ungültige Angabe.")
+    if db.community_zeile("meldungen", id_, conn.service_id, gid) is None:
+        return err("Schon beendet oder nicht gefunden.", 404)
+    db.community_setzen("meldungen", id_, status=status, notiz=notiz, bearbeiter=_audit_actor(_sess_get(request))[:100])
+    return ok()
+
+
+# ── Spielerbereich ──
+async def api_me_wettbewerb(request: web.Request) -> web.Response:
+    """Saison, Turniere und Abzeichen in einem."""
+    ctx, denied = await _spieler_ctx(request)
+    if denied is not None:
+        return denied
+    conn, gid, uid, en, jetzt, sid = ctx["conn"], ctx["gid"], ctx["uid"], ctx["en"], time.time(), ctx["conn"].service_id
+    namen = [str(r["ingame_name"]) for r in db.get_links_by_user(gid, uid)]
+    e, (key, von, bis) = _saison_einstellungen(conn), _aufgaben_zeitraum("monat", jetzt)
+    rang = await _dash_run(_saison_rangliste, conn, gid, von, bis) if e["enabled"] else []
+
+    def zeile(z: Dict[str, Any]) -> Dict[str, Any]:
+        return {**z, "uid": None, "ich": z["uid"] == uid, "name": _com_name(gid, z["uid"])}
+    ab = _abzeichen_einstellungen(conn)
+    abzeichen = None
+    if ab["enabled"]:
+        await _abzeichen_vergeben(conn, gid, uid, namen, jetzt)
+        hat, werte = db.abzeichen_von(gid, sid, uid), await _dash_run(db.abzeichen_werte, gid, sid, uid, namen)
+        abzeichen = [{"key": a[0], "art": a[1], "ziel": a[2], "symbol": a[3], "name": a[5] if en else a[4], "stand": min(a[2], werte[a[1]]), "seit": hat.get(a[0])}
+                     for a in _abzeichen_liste(conn)]
+    turniere = [await _dash_run(_turnier_view, conn, t, jetzt, en) for t in db.community_zeilen("turniere", sid, gid, ("geplant", "laeuft", "beendet"), 8)]
+    for t in turniere:
+        t["stand"] = [{**z, "ich": z["uid"] == str(uid), "uid": None} for z in t["stand"]]
+    return ok({"verknuepft": bool(namen), "abzeichen": abzeichen, "turniere": turniere, "saison": {
+        "key": key, "bis": bis, "punkte": e["punkte"], "preise": [{"geld_text": _spieler_geld(conn, p["geld"]) if p["geld"] else "", "rolle": bool(p["role_id"])} for p in e["preise"]],
+        "stand": [zeile(z) for z in rang[:10]], "ich": next((zeile(z) for z in rang if z["uid"] == uid), None),
+        "sieger": [{"saison": z["saison"], "platz": z["platz"], "punkte": z["punkte"], "name": _com_name(gid, z["user_id"])} for z in db.saison_sieger(gid, sid, 6)],
+    } if e["enabled"] else None})
+
+
+async def api_me_auktionen(request: web.Request) -> web.Response:
+    ctx, denied = await _spieler_ctx(request)
+    if denied is not None:
+        return denied
+    conn, gid, uid = ctx["conn"], ctx["gid"], ctx["uid"]
+    wallet, _bank = db.get_balance(gid, uid)
+    return ok({"wallet": wallet, "wallet_text": _spieler_geld(conn, wallet), "auktionen": [
+        _auktion_view(conn, a, uid) for a in db.community_zeilen("auktionen", conn.service_id, gid, ("laeuft", "beendet"), 20)
+        if a["status"] == "laeuft" or a["ende"] > time.time() - 7 * 86400]})
+
+
+async def post_me_auktion_gebot(request: web.Request) -> web.Response:
+    ctx, denied = await _spieler_ctx(request)
+    if denied is not None:
+        return denied
+    denied = _dash_rate_limited(request, "me.auktion", 1)
+    if denied is not None:
+        return denied
+    data = await body(request)
+    conn, gid, uid, en = ctx["conn"], ctx["gid"], ctx["uid"], _spieler_en(request, ctx["sess"], data)
+    if not _com_ganz(data.get("betrag"), 1, _COM_GELD_MAX):
+        return err("Ungültiger Betrag." if not en else "Invalid amount.")
+    code, a = await _dash_run(db.auktion_bieten, int(request.match_info["id"]), conn.service_id, gid, uid, str(ctx["name"]), data["betrag"], time.time())
+    if code == "weg":
+        return err("Diese Auktion ist beendet." if not en else "This auction has ended.", 409, code=code)
+    if code == "zu_wenig":
+        m = _auktion_view(conn, a)["mindest_text"]
+        return err(f"Inzwischen sind mindestens {m} nötig." if not en else f"At least {m} is needed by now.", 409, code=code)
+    if code == "guthaben":
+        return err("Dein Guthaben reicht dafür nicht." if not en else "Your balance is not enough for this.", 402, code=code)
+    if a["ueberboten"]:
+        e2 = _dm_englisch(a["ueberboten"], conn)
+        _hintergrund(_spieler_dm(a["ueberboten"], discord.Embed(
+            title="🔨 You have been outbid" if e2 else "🔨 Du wurdest überboten", color=0xE67E22,
+            description=f"**{discord.utils.escape_markdown(a['name'])}** · {_fmt_money(a['gebot'], conn)}\n" + (
+                f"Your {_fmt_money(a['altes_gebot'], conn)} are back in your wallet." if e2 else f"Deine {_fmt_money(a['altes_gebot'], conn)} sind zurück in deinem Wallet."))))
+    wallet, _bank = db.get_balance(gid, uid)
+    return ok({**_auktion_view(conn, a, uid), "wallet_text": _spieler_geld(conn, wallet)})
+
+
+async def api_me_abstimmungen(request: web.Request) -> web.Response:
+    ctx, denied = await _spieler_ctx(request)
+    if denied is not None:
+        return denied
+    conn, gid, uid = ctx["conn"], ctx["gid"], ctx["uid"]
+    if request.method == "POST":
+        denied = _dash_rate_limited(request, "me.abstimmung", 1)
+        if denied is not None:
+            return denied
+        id_, wahl = int(request.match_info["id"]), (await body(request)).get("wahl")
+        a = db.community_zeile("abstimmungen", id_, conn.service_id, gid)
+        if a is None or not _com_ganz(wahl, 0, 9) or not db.abstimmen(id_, gid, uid, wahl, time.time()):
+            return err("Diese Abstimmung ist beendet." if not ctx["en"] else "This poll has ended.", 409)
+        if a["message_id"]:
+            _hintergrund(_abstimmung_auffrischen(conn, id_, gid))
+    return ok({"abstimmungen": [_abstimmung_dict(a, uid) for a in db.community_zeilen("abstimmungen", conn.service_id, gid, ("laeuft", "beendet"), 10)]})
+
+
+async def api_me_spielernamen(request: web.Request) -> web.Response:
+    ctx, denied = await _spieler_ctx(request)
+    if denied is not None:
+        return denied
+    denied = _dash_rate_limited(request, "me.spielernamen", 1)
+    if denied is not None:
+        return denied
+    q = str(request.query.get("q") or "").strip()[:64]
+    return ok({"namen": await _dash_run(db.roster_namen, ctx["gid"], ctx["conn"].service_id, q) if len(q) >= 3 else []})
+
+
+async def post_me_meldung(request: web.Request) -> web.Response:
+    """Einen Spieler melden. Der Bot haengt die letzten Kills und die letzte bekannte Position an; der Melder sieht davon nichts."""
+    ctx, denied = await _spieler_ctx(request)
+    if denied is not None:
+        return denied
+    denied = _dash_rate_limited(request, "me.meldung", 5)
+    if denied is not None:
+        return denied
+    data = await body(request)
+    conn, gid, uid, en, jetzt = ctx["conn"], ctx["gid"], ctx["uid"], _spieler_en(request, ctx["sess"], data), time.time()
+    spieler, grund = str(data.get("spieler") or "").strip(), data.get("grund")
+    text = re.sub(r"[ \t]+", " ", re.sub(r"[\x00-\x09\x0b-\x1f]", "", str(data.get("text") or ""))).strip()
+    if grund not in _MELDE_GRUENDE:
+        return err("Bitte einen Grund wählen." if not en else "Please choose a reason.")
+    if not 10 <= len(text) <= 1000:
+        return err("Beschreibe in 10 bis 1000 Zeichen, was passiert ist." if not en else "Describe what happened in 10 to 1000 characters.")
+    if not spieler or not await _dash_run(db.roster_hat_namen, gid, conn.service_id, spieler):
+        return err("Diesen Spieler hat der Bot auf diesem Server noch nicht gesehen." if not en else "The bot has not seen this player on this server yet.", 404)
+    positionen = (getattr(conn.parser, "player_positions", None) or {}) if conn.parser is not None else {}
+    info = next((v for k, v in positionen.items() if str(k).lower() == spieler.lower() and isinstance(v, dict)), {})
+    privat = _position_privat(conn, spieler)
+    xz = None if privat else _ev_parse_pos(info.get("position"))
+    kontext = {"kills": [{**k, "ort": None} if privat else k for k in await _dash_run(db.kills_von, conn.service_id, spieler, jetzt - 7 * 86400)],
+               "position": {"x": round(xz[0], 1), "z": round(xz[1], 1), "ort": _nearest_location(xz[0], xz[1], _aktuelle_karte(conn)),
+                            "zeit": str(info.get("last_seen") or "")} if xz else None}
+    id_ = db.meldung_anlegen(conn.service_id, gid, uid, str(ctx["name"]), spieler, grund, text, kontext, jetzt, _MELDUNGEN_PRO_TAG)
+    if id_ is None:
+        return err(f"Du kannst höchstens {_MELDUNGEN_PRO_TAG} Meldungen in 24 Stunden schicken." if not en
+                   else f"You can send at most {_MELDUNGEN_PRO_TAG} reports in 24 hours.", 429, code="meldungen")
+    esc = lambda v: discord.utils.escape_mentions(discord.utils.escape_markdown(str(v)))  # noqa: E731
+    gruende = {"cheating": ("Cheating", "Cheating"), "combatlog": ("Combat-Log", "Combat logging"), "beleidigung": ("Beleidigung", "Insults"),
+               "bug": ("Bug ausgenutzt", "Exploiting"), "sonstiges": ("Sonstiges", "Other")}[grund]
+    e = discord.Embed(title=_ft(conn, "📣 SPIELER GEMELDET", "📣 PLAYER REPORTED"), color=0xE67E22, description=esc(text)[:3000])
+    e.add_field(name=_ft(conn, "Spieler", "Player"), value=esc(spieler)[:200], inline=True)
+    e.add_field(name=_ft(conn, "Grund", "Reason"), value=_ft(conn, *gruende), inline=True)
+    e.add_field(name=_ft(conn, "Gemeldet von", "Reported by"), value=f"<@{uid}>", inline=True)
+    if kontext["position"]:
+        p = kontext["position"]
+        e.add_field(name=_ft(conn, "Letzte Position", "Last position"), inline=False,
+                    value=f"[{p['x']:.0f} / {p['z']:.0f}]({_izurvive_url(p['x'], p['z'], _aktuelle_karte(conn))})" + (f" · {p['ort']}" if p["ort"] else ""))
+    if kontext["kills"]:
+        e.add_field(name=_ft(conn, "Letzte Kills", "Latest kills"), inline=False, value="\n".join(
+            f"<t:{int(k['ts'])}:R> {esc(k['killer'])} → {esc(k['opfer'])}" + (f" · {esc(k['waffe'])}" if k["waffe"] else "") for k in kontext["kills"][:5])[:1000])
+    e.set_footer(text=f"#{id_}")
+    # Nur in den eigenen Feed: ohne ihn wiche _post_feed auf „Alles Übrige“ aus, und das kann ein oeffentlicher Channel sein.
+    if cfg.feed_settings(gid, "player_report", conn.service_id):
+        await _post_feed(gid, "player_report", e, service_id=conn.service_id)
+    return ok({"id": id_})
+
+
+# ══════════════════════════════════════════════════════════════
+#  Einrichtungs-Assistent: alles Wichtige fuer einen neuen Server in einem Durchgang
+#
+#  Der Browser sammelt die Antworten, gespeichert wird erst mit „Fertig“ in EINEM Aufruf. Zuerst wird alles geprueft (ein
+#  Fehler = nichts passiert), dann laeuft jeder Teil fuer sich und meldet sein Ergebnis.
+# ══════════════════════════════════════════════════════════════
+_EINR_GRUPPEN: Tuple[Tuple[str, str, str, str, str, Tuple[str, ...], Tuple[str, ...]], ...] = (
+    # Schluessel, deutsch, englisch, Channel deutsch, Channel englisch, Feeds, davon empfohlen
+    ("kills", "Kills", "Kills", "killfeed", "killfeed", ("kill", "long_range_kill", "killstreak"), ("kill", "long_range_kill", "killstreak")),
+    ("tode", "Tode ohne Gegner", "Deaths without an opponent", "tode", "deaths",
+     ("suicide_death", "zombie_death", "wolf_death", "bear_death", "fall_death", "fire_death", "explosion_death", "trap_death",
+      "barbed_wire_death", "vehicle_death", "bleed_out_death", "unknown_death"),
+     ("suicide_death", "zombie_death", "wolf_death", "bear_death", "fall_death", "explosion_death")),
+    ("verbindungen", "Verbindungen", "Connections", "verbindungen", "connections", ("connect", "disconnect"), ("connect", "disconnect")),
+    ("bau", "Basenbau", "Base building", "basenbau", "base-building", ("build", "dismantle", "place", "flag_raise", "flag_lower"),
+     ("build", "dismantle", "flag_raise", "flag_lower")),
+    ("shop", "Shop", "Shop", "shop-log", "shop-log", ("shop_log", "shop_offer"), ("shop_log", "shop_offer")),
+    ("server", "Server und Community", "Server and community", "server-info", "server-info", ("server_restart", "restart", "weekly_recap", "community"),
+     ("restart", "weekly_recap", "community")),
+    ("team", "Nur für das Team", "Team only", "team-log", "team-log", ("admin_action", "combat_log", "rage_quit", "alt_account", "player_report"),
+     ("admin_action", "combat_log", "rage_quit", "player_report")))
+_EINR_STILE: Dict[str, Dict[str, int]] = {
+    "pve": {"kill_reward": 0},                                  # nicht gegen Spieler: keine Kill-Schwellen, siehe _einrichtung_stil
+    "pvp": {"long_range_kill_meter": 400, "killstreak_min": 5, "combat_log_seconds": 60, "kill_reward": 250},
+    "hardcore": {"long_range_kill_meter": 500, "killstreak_min": 5, "combat_log_seconds": 120, "kill_reward": 500}}
+_EINR_MODERATOR: Dict[str, List[str]] = {"players": ["view"], "bans": ["view", "create", "delete"], "whitelist": ["view", "create", "delete"], "map": ["view"],
+                                         "zones": ["view"], "diagnose": ["view"], "community": ["view", "edit"]}
+
+
+def _einrichtung_stil(conn: ServerConnection, stil: str) -> List[str]:
+    """Werte des Spielstils setzen. PvE heisst: nirgends eine Belohnung fuer das Toeten von Spielern. Eine selbst geschriebene
+    Aufgabenliste bleibt unberuehrt; enthaelt sie bei PvE noch Kills, steht das im Ergebnis (["kill_aufgaben"])."""
+    for k, v in _EINR_STILE[stil].items():
+        _conn_store(conn, k, v)
+    pve, saison, aufgaben = stil == "pve", _saison_einstellungen(conn), _aufgaben_einstellungen(conn)
+    _conn_store(conn, "abzeichen", {**_abzeichen_einstellungen(conn), "pve": pve})
+    if pve or saison["punkte"]["kills"] == 0:
+        punkte = {**saison["punkte"], "kills": 0 if pve else _SAISON_STANDARD["punkte"]["kills"]}
+        if not any(punkte.values()):
+            punkte["stunden"] = _SAISON_STANDARD["punkte"]["stunden"]
+        _conn_store(conn, "saison", {**saison, "punkte": punkte})
+    fertig, andere = (_AUFGABEN_PVE, _AUFGABEN_STANDARD["aufgaben"]) if pve else (_AUFGABEN_STANDARD["aufgaben"], _AUFGABEN_PVE)
+    if aufgaben["aufgaben"] == andere:
+        _conn_store(conn, "tagesaufgaben", {**aufgaben, "aufgaben": copy.deepcopy(fertig)})
+    elif pve and any(a["typ"] in ("kills", "opfer") for a in aufgaben["aufgaben"]):
+        return ["kill_aufgaben"]
+    return []
+
+
+def _einrichtung_checkliste(conn: ServerConnection, gid: Optional[int]) -> List[Dict[str, Any]]:
+    """Was erledigt ist. ``pflicht``: ohne das laeuft der Bot nicht richtig, der Rest sind Empfehlungen."""
+    feeds = cfg.server_feeds(gid, conn.service_id) if gid else {}
+    punkte = (("token", bool(conn.token) and conn.api is not None, True), ("ftp", conn.ftp is not None, True), ("discord", bool(conn.guild_ids), True),
+              ("logs", conn.ftp is not None and not conn.poll_zustand, True), ("feeds", any(isinstance(f, dict) and f.get("channel_id") for f in (feeds or {}).values()), True),
+              ("shop", conn.catalog is not None and any(_item_sichtbar(it) for it in conn.catalog.items), False),
+              ("aufgaben", _aufgaben_einstellungen(conn)["enabled"], False), ("neustart", bool(_restart_tasks(conn)), False),
+              ("backup", bool(_backup_liste(conn)), False), ("team", bool(_dash_perms_of(conn)), False))
+    return [{"key": k, "ok": bool(o), "pflicht": p} for k, o, p in punkte]
+
+
+async def api_einrichtung(request: web.Request) -> web.Response:
+    conn, denied = _dash_perm_owner_only(request)
+    if denied is not None:
+        return denied
+    gid = _mgmt_sicht(request, conn).guild_id
+    guild = bot.get_guild(int(gid)) if gid and bot is not None else None
+    _auto_restart_migrieren(conn)
+    zone, _quelle = await _server_zeitzone(conn)
+    sess, gruppen = _sess_get(request), []
+    for key, de, en, kde, ken, feeds, empfohlen in _EINR_GRUPPEN:
+        stand = {f: cfg.feed_settings(int(gid), f, conn.service_id) if gid else None for f in feeds}
+        kanaele = [str(v["channel_id"]) for v in stand.values() if v]
+        gruppen.append({"key": key, "de": de, "en": en, "neu": ken if _feed_sprache(conn) == "en" else kde,
+                        "kanal": max(set(kanaele), key=kanaele.count) if kanaele else "",
+                        "feeds": [{"key": f, "label": FEED_TYPES[f]["label"], "da": bool(stand[f] and stand[f].get("enabled", True)), "empfohlen": f in empfohlen,
+                                   "frei": await _module_erlaubt(f, sess, conn)} for f in feeds]})
+    me = getattr(guild, "me", None)
+    aktionen = conn.get("action_economy") or {}
+    plaene = _restart_tasks(conn)
+    return ok({
+        "server": {"name": conn.name, "karte": _karten_anzeige(_canonical_map_name(_aktuelle_karte(conn))), "discord": guild.name if guild is not None else None, "zone": zone},
+        "checkliste": _einrichtung_checkliste(conn, gid), "gruppen": gruppen, "stile": _EINR_STILE,
+        "jetzt": {"long_range_kill_meter": conn.get("long_range_kill_meter", 300), "killstreak_min": conn.get("killstreak_min", 3),
+                  "combat_log_seconds": conn.get("combat_log_seconds", 60), "kill_reward": int(conn.get("kill_reward", 0) or 0)},
+        "kanaele": [{"id": str(c.id), "name": c.name, "offen": bool(c.permissions_for(guild.default_role).view_channel)}
+                    for c in (guild.text_channels if guild is not None else [])],
+        "rollen": [{"id": str(r.id), "name": r.name} for r in sorted(guild.roles, key=lambda r: -r.position)
+                   if not r.is_default() and not getattr(r, "managed", False)] if guild is not None else [],
+        "darf_kanaele": bool(me is not None and me.guild_permissions.manage_channels),
+        "darf_rollen": bool(me is not None and me.guild_permissions.manage_roles),
+        "economy": {"symbol": str(conn.get("currency_symbol") or ""), "start": int(conn.get("starting_balance", 0) or 0),
+                    "stunde": int(aktionen.get("playtime_per_hour", 0) or 0)},
+        "aufgaben": _aufgaben_einstellungen(conn)["enabled"],
+        "neustart": {"da": len(plaene), "stunden": int(plaene[0].get("interval_seconds", 14400)) // 3600 if plaene else None}})
+
+
+def _einrichtung_pruefen(data: Dict[str, Any], gid: int, guild: Any) -> Union[Dict[str, Any], str]:
+    """Alle Antworten pruefen, bevor irgendetwas passiert."""
+    aus: Dict[str, Any] = {"gruppen": {}, "stil": data.get("stil") or "lassen"}
+    if aus["stil"] not in ("lassen", *_EINR_STILE):
+        return "Ungültige Angabe."
+    gruppen, bekannt = data.get("gruppen") or {}, {g[0]: g for g in _EINR_GRUPPEN}
+    if not isinstance(gruppen, dict) or not set(gruppen) <= set(bekannt):
+        return "Ungültige Angabe."
+    for key, g in gruppen.items():
+        if not isinstance(g, dict) or not isinstance(g.get("feeds"), list) or not set(map(str, g["feeds"])) <= set(bekannt[key][5]):
+            return "Ungültige Angabe."
+        kanal = g.get("kanal")
+        if not g["feeds"] or kanal in (None, ""):
+            continue
+        if kanal != "neu" and (not isinstance(kanal, str) or not re.fullmatch(r"\d{1,20}", kanal) or guild.get_channel(int(kanal)) is None):
+            return "Diesen Channel gibt es auf dem Discord-Server nicht."
+        aus["gruppen"][key] = {"feeds": list(dict.fromkeys(g["feeds"])), "kanal": kanal}
+        if kanal != "neu":
+            continue
+        name, sicht, rollen, rolle_neu = g.get("name") or "", g.get("sicht") or "alle", g.get("rollen") or [], g.get("rolle_neu") or ""
+        if not isinstance(name, str) or len(name) > 100 or name.strip() and not _ort_kanalname(name):
+            return "Der Channel-Name enthält keine gültigen Zeichen."
+        if sicht not in ("alle", "rollen") or not isinstance(rollen, list) or len(rollen) > 20:
+            return "Ungültige Angabe."
+        if sicht == "rollen":
+            if any(not isinstance(r, str) or not re.fullmatch(r"\d{1,20}", r) or guild.get_role(int(r)) is None or guild.get_role(int(r)).is_default() for r in rollen):
+                return "Diese Rolle gibt es auf dem Discord-Server nicht (mehr)."
+            if rolle_neu:
+                rolle_neu = _com_text(rolle_neu, 1, 100)
+                if rolle_neu is None or rolle_neu.lower().lstrip("@") in ("everyone", "here"):
+                    return "Der Name der neuen Rolle muss 1 bis 100 Zeichen haben und darf nicht everyone oder here sein."
+                if not guild.me.guild_permissions.manage_roles:
+                    return "Dem Bot fehlt die Berechtigung „Rollen verwalten“, um die Rolle anzulegen."
+            if not rollen and not rolle_neu and key != "team":
+                return "Wähle für den neuen Channel mindestens eine Rolle oder gib einen Namen für eine neue Rolle ein."
+        aus["gruppen"][key].update(name=_ort_kanalname(name), rollen=rollen if sicht == "rollen" else [],
+                                   rolle_neu=rolle_neu if sicht == "rollen" else "", privat=sicht == "rollen" or key == "team")
+    if any(g["kanal"] == "neu" for g in aus["gruppen"].values()) and not guild.me.guild_permissions.manage_channels:
+        return "Dem Bot fehlt die Berechtigung „Kanäle verwalten“, um den Channel oder die Kategorie anzulegen."
+    kategorie = _com_text(data.get("kategorie") or "Killfeed", 1, 100)
+    if kategorie is None:
+        return "Der Name der Kategorie darf höchstens 100 Zeichen haben."
+    aus["kategorie"] = kategorie
+    eco = data.get("economy")
+    if eco is not None:
+        symbol = _com_text(eco.get("symbol"), 1, 10) if isinstance(eco, dict) else None
+        if symbol is None or not all(_com_ganz(eco.get(k), 0, _COM_GELD_MAX) for k in ("start", "stunde")):
+            return "Economy: Symbol mit 1 bis 10 Zeichen und Beträge von 0 bis 1.000.000.000."
+        aus["economy"] = {"symbol": symbol, "start": eco["start"], "stunde": eco["stunde"]}
+    if data.get("aufgaben") not in (None, True, False):
+        return "Ungültige Angabe."
+    aus["aufgaben"] = data.get("aufgaben")
+    neustart = data.get("neustart")
+    if neustart is not None:
+        if not isinstance(neustart, dict) or not _DASH_TIME_RE.match(str(neustart.get("zeit") or "")) or neustart.get("stunden") not in (2, 3, 4, 6, 8, 12, 24) \
+                or isinstance(neustart.get("stunden"), bool):
+            return "Neustart: Uhrzeit im Format 04:00 und ein Abstand aus der Liste."
+        aus["neustart"] = {"zeit": str(neustart["zeit"]), "stunden": neustart["stunden"]}
+    team = data.get("team") or {}
+    listen = [team.get(k) or [] for k in ("mods", "admins")] if isinstance(team, dict) else [None]
+    if any(not isinstance(li, list) or len(li) > 10 or any(not isinstance(r, str) or not r.isdigit() or guild.get_role(int(r)) is None
+                                                          or guild.get_role(int(r)).is_default() for r in li) for li in listen):
+        return "Diese Rolle gibt es auf dem Discord-Server nicht (mehr)."
+    aus["team"] = {"mods": listen[0], "admins": listen[1]}
+    return aus
+
+
+async def _einrichtung_rolle(guild: Any, name: str, angelegt: Dict[str, Any], grund: str) -> Any:
+    """Rolle mit diesem Namen holen oder ohne jedes Recht anlegen. ``angelegt``: in diesem Durchgang schon erstellte - Discord
+    meldet sie dem Bot erst etwas spaeter, sonst gaebe es dieselbe Rolle fuer zwei Channels doppelt."""
+    da = angelegt.get(name.lower()) or next((r for r in guild.roles if not r.is_default() and not getattr(r, "managed", False)
+                                             and str(r.name).lower() == name.lower()), None)
+    if da is None:
+        da = angelegt[name.lower()] = await guild.create_role(name=name, permissions=discord.Permissions.none(), reason=grund)
+    return da
+
+
+async def _einrichtung_kanal(conn: ServerConnection, guild: Any, g: Tuple[Any, ...], wahl: Dict[str, Any], kategorie: str, team: List[str],
+                             angelegt: Dict[str, Any], grund: str) -> Tuple[Any, List[str]]:
+    """Den Channel einer Gruppe holen oder anlegen; dazu die Namen der Rollen, die ihn sehen (leer = alle). Einen gleichnamigen
+    Channel benutzt der Bot, wie er ist - ausser er soll nur fuer bestimmte Rollen sein und der vorhandene ist fuer alle offen."""
+    name, privat = wahl["name"] or (g[4] if _feed_sprache(conn) == "en" else g[3]), wahl["privat"]
+    gleich = [c for c in guild.text_channels if c.name == name and not (privat and c.permissions_for(guild.default_role).view_channel)]
+    if gleich:
+        return next((c for c in gleich if str(getattr(getattr(c, "category", None), "name", "")).lower() == kategorie.lower()), gleich[0]), []
+    rollen = [guild.get_role(int(r)) for r in dict.fromkeys(wahl["rollen"] + (team if g[0] == "team" else []))]
+    if wahl["rolle_neu"]:
+        neu = await _einrichtung_rolle(guild, wahl["rolle_neu"], angelegt, grund)
+        rollen += [neu] if all(r.id != neu.id for r in rollen) else []
+    kat = next((c for c in guild.categories if str(c.name).lower() == kategorie.lower()), None) or await guild.create_category(kategorie, reason=grund)
+    rechte = {guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, embed_links=True, read_message_history=True),
+              guild.default_role: discord.PermissionOverwrite(view_channel=False) if privat else discord.PermissionOverwrite(send_messages=False)}
+    if privat:                                                  # lesen ja, schreiben nur im Team-Channel
+        nur_lesen = {} if g[0] == "team" else {"send_messages": False}
+        rechte.update({r: discord.PermissionOverwrite(view_channel=True, read_message_history=True, **nur_lesen) for r in rollen})
+    return await guild.create_text_channel(name, category=kat, overwrites=rechte, reason=grund), [str(r.name) for r in rollen] if privat else []
+
+
+async def post_einrichtung(request: web.Request) -> web.Response:
+    conn, denied = _dash_perm_owner_only(request)
+    if denied is not None:
+        return denied
+    data = await body(request)
+    gid = _mgmt_sicht(request, conn).guild_id
+    guild = bot.get_guild(int(gid)) if gid else None
+    if guild is None or getattr(guild, "me", None) is None:
+        return err("Der Bot ist auf dem Discord-Server nicht erreichbar.", 409)
+    e = _einrichtung_pruefen(data, int(gid), guild)
+    if isinstance(e, str):
+        return err(e)
+    denied = _dash_rate_limited(request, "einrichtung", 5)
+    if denied is not None:
+        return denied
+    sess, ergebnisse = _sess_get(request), []
+    grund = f"Einrichtung – {_audit_actor(sess)}"
+
+    async def teil(key: str, was: Callable[[], Any]) -> None:
+        """Einen Teil ausfuehren; ein Fehler betrifft nur ihn."""
+        try:
+            info = await was()
+            ergebnisse.append({"teil": key, "ok": True, "info": info or []})
+        except discord.Forbidden:
+            ergebnisse.append({"teil": key, "ok": False, "fehler": "Discord hat das abgelehnt: dem Bot fehlt eine Berechtigung."})
+        except discord.HTTPException as ex:
+            ergebnisse.append({"teil": key, "ok": False, "fehler": f"Discord meldet einen Fehler ({getattr(ex, 'status', '?')})."})
+        except Exception as ex:  # noqa: BLE001
+            log.error(f"[EINRICHTUNG] {key} ({conn.service_id}): {type(ex).__name__}: {ex}")
+            ergebnisse.append({"teil": key, "ok": False, "fehler": "Das hat nicht geklappt. Bitte später noch einmal versuchen."})
+
+    def gruppe_einrichten(g: Tuple[Any, ...], wahl: Dict[str, Any]) -> Callable[[], Any]:
+        async def los() -> List[str]:
+            keys = [k for k in wahl["feeds"] if await _module_erlaubt(k, sess, conn)]
+            if not keys:
+                raise RuntimeError("kein Feed freigeschaltet")
+            kanal, rollen = (await _einrichtung_kanal(conn, guild, g, wahl, e["kategorie"], e["team"]["mods"] + e["team"]["admins"], angelegt, grund)
+                             if wahl["kanal"] == "neu" else (guild.get_channel(int(wahl["kanal"])), []))
+            ziel = cfg.server_feeds(int(gid), conn.service_id, anlegen=True)
+            for k in keys:
+                bisher = cfg.feed_settings(int(gid), k, conn.service_id)
+                eintrag = dict(bisher) if bisher else {"colour": FEED_TYPES[k]["farbe"], "location": True, "footer_ts": False, "note": ""}
+                if eintrag.get("sprueche") is None:
+                    eintrag.pop("sprueche", None)
+                ziel[k] = {**eintrag, "enabled": True, "channel_id": int(kanal.id)}
+            cfg.save_guilds()
+            return ["#" + str(kanal.name), str(len(keys)), ", ".join("@" + r for r in rollen)]
+        return los
+    angelegt: Dict[str, Any] = {}
+    for g in _EINR_GRUPPEN:
+        if g[0] in e["gruppen"]:
+            await teil("feeds:" + g[0], gruppe_einrichten(g, e["gruppen"][g[0]]))
+
+    if e["stil"] != "lassen":
+        async def stil() -> List[str]:
+            return _einrichtung_stil(conn, e["stil"])
+        await teil("stil", stil)
+    if e.get("economy"):
+        async def economy() -> None:
+            _conn_store(conn, "currency_symbol", e["economy"]["symbol"])
+            _conn_store(conn, "starting_balance", e["economy"]["start"])
+            _conn_store(conn, "action_economy", {**(conn.get("action_economy") or {}), "playtime_per_hour": e["economy"]["stunde"]})
+        await teil("economy", economy)
+    if e["aufgaben"] is not None:
+        async def aufgaben() -> None:
+            _conn_store(conn, "tagesaufgaben", {**_aufgaben_einstellungen(conn), "enabled": e["aufgaben"]})
+        await teil("aufgaben", aufgaben)
+    if e.get("neustart"):
+        async def neustart() -> List[str]:
+            if await _modul_pruefen("auto_tasks.restart_schedule", request, conn) is not None:
+                raise RuntimeError("Auto-Aufgaben nicht freigeschaltet")
+            zone, _q = await _server_zeitzone(conn)
+            hh, mm = (int(x) for x in e["neustart"]["zeit"].split(":"))
+            erster = datetime.now(ZoneInfo(zone)).replace(hour=hh, minute=mm, second=0, microsecond=0).timestamp()
+            schritt = e["neustart"]["stunden"] * 3600
+            while erster - schritt > time.time():
+                erster -= schritt
+            while erster <= time.time():
+                erster += schritt
+            _auto_restart_alle_loeschen(conn)                   # sonst liefen alter und neuer Plan nebeneinander
+            _auto_restart_task_setzen(conn, e["neustart"]["zeit"], e["neustart"]["stunden"], erster)
+            return [str(int(erster))]
+        await teil("neustart", neustart)
+    if e["team"]["mods"] or e["team"]["admins"]:
+        async def team() -> List[str]:
+            perms = {k: dict(v) for k, v in _dash_perms_of(conn).items() if isinstance(v, dict)}
+            for rollen, rechte in ((e["team"]["mods"], _EINR_MODERATOR), (e["team"]["admins"], {k: list(acts) for k, _d, _e, acts in _DASH_PERM_CATS})):
+                for r in rollen:                                # nur dazugeben, nie etwas wegnehmen
+                    alt = perms.setdefault("role:" + r, {})
+                    for kat, acts in rechte.items():
+                        alt[kat] = list(dict.fromkeys(list(alt.get(kat) or []) + acts))
+            _conn_store(conn, "dashboard_perms", perms)
+            return [str(len(set(e["team"]["mods"] + e["team"]["admins"])))]
+        await teil("team", team)
+    _audit_add("dashboard", _audit_actor(sess), "Einrichtung abgeschlossen", f"{sum(1 for r in ergebnisse if r['ok'])}/{len(ergebnisse)} Teile · {conn.name}")
+    return ok({"ergebnisse": ergebnisse, "checkliste": _einrichtung_checkliste(conn, gid)})
 
 
 def _anzahl_oder_none(v: Any) -> Optional[float]:
@@ -62417,13 +64050,14 @@ before a consumer arbitration board.</p>
 """
 
 _DATENSCHUTZ_DE = """
-<p><i>Stand: 22. Dezember 2026</i></p>
+<p><i>Stand: 24. Dezember 2026</i></p>
 <h2>1. Verantwortlicher</h2>
 <p>Deacon Härschel, Roermonder Straße 48, 41812 Erkelenz<br>
 E-Mail: adminbrigardekillfeed@gmail.com</p>
 <h2>2. Übersicht der Verarbeitungen</h2>
 <p>Anmeldung über Discord, Betrieb des Discord-Bots und seiner Community-Funktionen
-(u. a. Level-System, Tickets, Wortfilter, Honeypot, Glücksrad, Kredite, Shop), dein
+(u. a. Level-System, Tickets, Wortfilter, Honeypot, Glücksrad, Kredite, Shop, Aufgaben,
+Saison, Turniere, Abzeichen, Auktionen, Abstimmungen, Spieler-Meldungen), dein
 eigener Nitrado-Zugang, die Server-Logs deines DayZ-Servers, Veröffentlichung erkannter
 Ereignisse in Discord, das Spieler-Dashboard, die Verifizierung (Zweitaccount- und
 VPN-Erkennung), der KI-Helfer, Social-Feeds, Hosting, Protokolldateien sowie – falls
@@ -62449,7 +64083,21 @@ bei einem Treffer wird die Nachricht gelöscht bzw. das Konto nach den Einstellu
 Betreibers behandelt (z. B. Timeout, Kick, Bann) und der Vorgang im Log-Kanal des
 Betreibers vermerkt.</li>
 <li><b>Economy, Shop, Rollen-Shop, Gutscheine, Glücksrad, Kredite:</b> Kontostände,
-Käufe, Gewinne, Kredite und Rückzahlungen je Nutzer und Server.</li>
+Käufe, Gewinne, Kredite und Rückzahlungen je Nutzer und Server. Verschenkst du etwas,
+werden zusätzlich dein Name und deine Nachricht gespeichert und dem Empfänger angezeigt.</li>
+<li><b>Aufgaben, Saison, Turniere und Abzeichen:</b> der Fortschritt aus Spielzeit, Kills
+(auch Ort, Waffe und Entfernung), Bauen, Flaggen, Emotes und Logins, erledigte Aufgaben,
+daraus berechnete Punkte und Platzierungen sowie verliehene Abzeichen, Preise und Rollen.
+Ranglisten und Sieger sehen die Spieler dieses Servers im Spieler-Dashboard; Ergebnisse
+kann der Bot in Discord veröffentlichen.</li>
+<li><b>Auktionen:</b> das jeweils höchste Gebot mit Discord-ID, Name und Betrag. Wer führt
+oder gewonnen hat, sehen die anderen Spieler dieses Servers; den Gewinner kann der Bot in
+Discord veröffentlichen. Wirst du überboten oder gewinnst du, schickt dir der Bot eine
+Direktnachricht.</li>
+<li><b>Abstimmungen:</b> Discord-ID und gewählte Antwort, damit jedes Konto nur einmal
+zählt und seine Wahl ändern kann. Angezeigt werden nur die Summen, auch dem Betreiber
+nicht, wer wie gestimmt hat.</li>
+<li><b>Spieler-Meldungen:</b> siehe Ziffer 8.</li>
 <li><b>Willkommens-/Verlassen-Nachrichten, Reaction Roles:</b> Nutzer-ID, Name und ggf.
 Profilbild beim Posten der Nachricht bzw. beim Vergeben der Rolle.</li>
 </ul>
@@ -62485,9 +64133,21 @@ ihre letzte bekannte Position sowie gemerkte Orte angezeigt. Positionen anderer 
 werden nur gezeigt, soweit der Betreiber das einstellt (z. B. Mitglieder desselben
 Teams). Rechtsgrundlage: Art. 6 Abs. 1 lit. b DSGVO (vom Spieler gewünschte Funktion)
 bzw. lit. f DSGVO.</p>
+<p><b>Spieler-Meldungen:</b> Spieler können andere Spieler wegen eines Regelverstoßes
+melden. Gespeichert werden Discord-ID und Name der meldenden Person, der Spielname der
+gemeldeten Person, Grund, Beschreibung und Zeitpunkt, der Bearbeitungsstand mit Notiz und
+Name des Bearbeiters sowie aus den Server-Logs die letzten Kills der gemeldeten Person
+(höchstens zehn aus den letzten sieben Tagen) und ihre letzte bekannte Position. Die
+Position fehlt, wenn der Betreiber den Standort dieser Person ausgeblendet hat. Zugriff
+hat nur das vom Betreiber berechtigte Team; auf Wunsch postet der Bot die Meldung in einen
+vom Betreiber gewählten Kanal. Die gemeldete Person wird vom Dienst nicht automatisch
+benachrichtigt. Eine Meldung löst keine automatischen Folgen aus, darüber entscheidet das
+Team. Meldungen werden nach 180 Tagen gelöscht; in Discord gepostete Nachrichten bleiben
+dort, bis sie jemand löscht. Rechtsgrundlage: Art. 6 Abs. 1 lit. f DSGVO (berechtigtes
+Interesse des Betreibers an fairem Spiel und Moderation).</p>
 <h2>9. Gespeicherte Statistiken, Einstellungen und Datenbanken</h2>
-<p>Kill-Statistiken, Spielzeiten, Wirtschafts-/Währungsdaten, Zonen, Shop-Käufe,
-Banliste, Whitelist, Ankündigungen und geplante Aufgaben werden gespeichert, solange
+<p>Kill-Statistiken, Spielzeiten, Wirtschafts-/Währungsdaten, Saison- und
+Turnierergebnisse, Abzeichen, Auktionen, Abstimmungen, Zonen, Shop-Käufe, Banliste, Whitelist, Ankündigungen und geplante Aufgaben werden gespeichert, solange
 der zugehörige Server-Zugang bei diesem Dienst besteht. Trennst du die Verbindung zu
 deinem Server, werden diese Daten NICHT automatisch gelöscht, damit sie bei erneutem
 Verbinden wieder vorliegen; eine Löschung kannst du jederzeit per E-Mail an die oben
@@ -62604,9 +64264,11 @@ Datenschutzhinweisen der jeweiligen Anbieter.</p>
 <h2>20. Speicherdauer und Löschung</h2>
 <p>Session-Cookie: max. 12 Stunden. Verwaltungsprotokoll: rollierend, letzte 500
 Aktionen. Verifizierungsdaten: nach Einstellung des Server-Betreibers, Standard 24
-Monate seit letzter Aktivität. Server-, Spieler- und Community-Daten (Kills, Zonen,
-Economy, Level, Banliste u. Ä.): bis zur Löschung auf Anfrage, auch nach Trennen deiner
-Server-Verbindung (siehe Ziffer 9). Anzeige-Einstellungen (Sprache, Aussehen,
+Monate seit letzter Aktivität. Spieler-Meldungen: 180 Tage. Tagesgenauer
+Aufgaben-Fortschritt und erledigte Aufgaben: 40 Tage. Server-, Spieler- und Community-Daten
+(Kills, Zonen, Economy, Level, Saison- und Turnierergebnisse, Abzeichen samt Gesamtzahl von
+Bauten und Flaggen, Gebote, Stimmen, Geschenk-Nachrichten, Banliste u. Ä.): bis zur
+Löschung auf Anfrage, auch nach Trennen deiner Server-Verbindung (siehe Ziffer 9). Anzeige-Einstellungen (Sprache, Aussehen,
 Tool-Favoriten): bis du sie änderst, zurücksetzt oder ihre Löschung verlangst. Angaben im
 lokalen Speicher: bis du die Websitedaten deines Browsers löschst. E-Mail-Anfragen: bis
 zur Erledigung.</p>
@@ -62638,13 +64300,14 @@ ergeben, jederzeit widersprechen.</p>
 """
 
 _DATENSCHUTZ_EN = """
-<p><i>Last updated: 22 December 2026</i></p>
+<p><i>Last updated: 24 December 2026</i></p>
 <h2>1. Controller</h2>
 <p>Deacon Härschel, Roermonder Straße 48, 41812 Erkelenz, Germany<br>
 Email: adminbrigardekillfeed@gmail.com</p>
 <h2>2. Overview of processing</h2>
 <p>Login via Discord, operation of the Discord bot and its community features (including
-level system, tickets, word filter, honeypot, wheel of fortune, loans, shop), your own
+level system, tickets, word filter, honeypot, wheel of fortune, loans, shop, tasks,
+seasons, tournaments, badges, auctions, polls, player reports), your own
 Nitrado access, the server logs of your DayZ server, publication of detected events in
 Discord, the player dashboard, verification (alt account and VPN detection), the AI
 helper, social feeds, hosting, log files and – if used – voluntary donations via
@@ -62668,7 +64331,20 @@ a match the message is deleted or the account is handled according to the operat
 settings (e.g. timeout, kick, ban) and the event is noted in the operator's log
 channel.</li>
 <li><b>Economy, shop, role shop, coupons, wheel of fortune, loans:</b> balances,
-purchases, prizes, loans and repayments per user and server.</li>
+purchases, prizes, loans and repayments per user and server. If you give something as a
+gift, your name and your message are also stored and shown to the recipient.</li>
+<li><b>Tasks, seasons, tournaments and badges:</b> progress from playtime, kills (including
+place, weapon and distance), building, flags, emotes and logins, completed tasks, the
+points and rankings calculated from them, and awarded badges, prizes and roles. Rankings
+and winners are visible to the players of this server in the player dashboard; the bot can
+publish results in Discord.</li>
+<li><b>Auctions:</b> the current highest bid with Discord ID, name and amount. The other
+players of this server see who is leading or has won; the bot can publish the winner in
+Discord. If you are outbid or win, the bot sends you a direct message.</li>
+<li><b>Polls:</b> Discord ID and chosen answer, so that each account counts only once and
+can change its choice. Only totals are shown; not even the operator sees who voted for
+what.</li>
+<li><b>Player reports:</b> see Section 8.</li>
 <li><b>Welcome/leave messages, reaction roles:</b> user ID, name and, where applicable,
 avatar when posting the message or assigning the role.</li>
 </ul>
@@ -62700,8 +64376,20 @@ purchases and – if the operator enables the live map – their last known posi
 saved places. Positions of other players are only shown as far as the operator sets
 this up (e.g. members of the same team). Legal basis: Art. 6(1)(b) GDPR (feature
 requested by the player) or Art. 6(1)(f) GDPR.</p>
+<p><b>Player reports:</b> Players can report other players for breaking the rules. Stored
+are the Discord ID and name of the reporting person, the in-game name of the reported
+person, reason, description and time, the processing status with a note and the name of the
+person handling it, and from the server logs the reported person's latest kills (at most
+ten from the last seven days) and last known position. The position is left out if the
+operator has hidden this person's location. Only the team authorised by the operator has
+access; if the operator wishes, the bot posts the report to a channel of their choice. The
+service does not automatically notify the reported person. A report does not trigger any
+automatic consequences, the team decides. Reports are deleted after 180 days; messages
+posted in Discord remain there until someone deletes them. Legal basis: Art. 6(1)(f) GDPR
+(legitimate interest of the operator in fair play and moderation).</p>
 <h2>9. Stored statistics, settings and databases</h2>
-<p>Kill statistics, playtimes, economy/currency data, zones, shop purchases, ban list,
+<p>Kill statistics, playtimes, economy/currency data, season and tournament results,
+badges, auctions, polls, zones, shop purchases, ban list,
 whitelist, announcements and scheduled tasks are stored as long as the associated
 server access exists with this service. If you disconnect your server, this data is
 NOT deleted automatically so that it is available again when you reconnect; you can
@@ -62812,8 +64500,10 @@ respective providers.</p>
 <h2>20. Retention and deletion</h2>
 <p>Session cookie: max. 12 hours. Administration log: rolling, last 500 actions.
 Verification data: according to the server operator's setting, default 24 months since
-last activity. Server, player and community data (kills, zones, economy, levels, ban
-list etc.): until deletion on request, even after disconnecting your server (see
+last activity. Player reports: 180 days. Daily task progress and completed tasks: 40 days.
+Server, player and community data (kills, zones, economy, levels, season and tournament
+results, badges including the total number of builds and flags, bids, votes, gift messages,
+ban list etc.): until deletion on request, even after disconnecting your server (see
 Section 9). Display settings (language, appearance, favourite tools): until you change or
 reset them or request their deletion. Data in local storage: until you delete your
 browser's website data. Email requests: until resolved.</p>
@@ -63348,6 +65038,13 @@ def build_app() -> web.Application:
     r.add_get("/api/me/einstellungen", api_me_einstellungen)
     r.add_post("/api/me/einstellungen", api_me_einstellungen)
     r.add_get("/api/me/aufgaben", api_me_aufgaben)
+    r.add_get("/api/me/wettbewerb", api_me_wettbewerb)
+    r.add_get("/api/me/auktionen", api_me_auktionen)
+    r.add_post(r"/api/me/auktionen/{id:\d{1,15}}/gebot", post_me_auktion_gebot)
+    r.add_get("/api/me/abstimmungen", api_me_abstimmungen)
+    r.add_post(r"/api/me/abstimmungen/{id:\d{1,15}}", api_me_abstimmungen)
+    r.add_get("/api/me/spielernamen", api_me_spielernamen)
+    r.add_post("/api/me/meldung", post_me_meldung)
     r.add_post("/api/me/aufgaben/abholen", post_me_aufgaben_abholen)
     r.add_post("/api/me/quote", post_me_quote)
     r.add_get("/api/me/roles", api_me_roles)
@@ -63701,6 +65398,13 @@ def build_app() -> web.Application:
     r.add_get("/api/economy/config", api_economy_get_config)
     r.add_post("/api/economy/config", api_economy_set_config)
     r.add_get("/api/economy/aufgaben", api_economy_aufgaben)
+    r.add_get("/api/community", api_community)
+    r.add_post("/api/community/{teil:saison|abzeichen}", api_community_einstellungen)
+    r.add_post("/api/community/{art:turniere|auktionen|abstimmungen}", api_community_anlegen)
+    r.add_delete(r"/api/community/{art:turniere|auktionen|abstimmungen}/{id:\d{1,15}}", api_community_beenden)
+    r.add_post(r"/api/community/meldungen/{id:\d{1,15}}", api_community_meldung)
+    r.add_get("/api/einrichtung", api_einrichtung)
+    r.add_post("/api/einrichtung", post_einrichtung)
     r.add_post("/api/economy/aufgaben", api_economy_aufgaben)
     r.add_get("/api/economy/actions", api_economy_actions_get)
     r.add_post("/api/economy/actions", api_economy_actions_set)
@@ -64301,6 +66005,7 @@ async def stop_dashboard() -> None:
 # neue Fassung ersetzt werden (siehe _extract_assets).
 _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
     "index.html": (
+        "61cec62a9cfc95ea468f2cb8fa07900bc66cdcad18220b614effe8df16606e77",
         "92f5c157e41dc5e9152383d351912a01c982b66e8c15dcbe9a0e59502854d258",
         "8b8c86582f13d956acb6abc101aa9811f3efa7fc9e52ee50cd3fe57527bdcd47",
         "ee59a45a226efb5939f7f1520c7ed7858ce97f4a088189aed9f770f12cfd78ef",
@@ -64345,6 +66050,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "7669dcb4c7cef2b712482e6d94f94e4a3498a23f60d9bc68d046728b9b420267",
     ),
     "styles.css": (
+        "a8d048a21111652396f006fb58ced63b98c881342c78b12620419d6f1d670fe8",
         "d043d3746ab2c42ce7cab41f623022efea80a4d027a7f0e534d920d521ef1cd5",
         "bf41d77b1de704e48b6462a678d2bdd201951c95da096726195143ab9eaf84c8",
         "8a6b5a55234e89bb8f309c5b4328c1e3f792e118bc3c17d571cf283113293319",
@@ -64412,6 +66118,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "3e8f3446b769d3d35f95bf691ffdf82beebbaff95872170c285fb2869780f93f",
     ),
     "app.js": (
+        "8b04c20a915c853d91016f6c6f9421c0a63a36c1e632bb3404ad4bbc97f689c5",
         "e83bfa27a782fd71c5f8ae3a2cfc995fa0e4811593b5ba21a37bcbc1512cc257",
         "e8a2019d021ede11528fb586dda31583fe757c4eafc8da490d99be0a69aa8845",
         "79ca960722919b198e4b7025cf42427145af7e1589953783f7ad1ad8f1b23d91",
