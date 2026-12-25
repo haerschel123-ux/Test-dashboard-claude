@@ -10093,6 +10093,7 @@ _SUBCMD_DEFS: Tuple[Tuple[str, str, str, str, str], ...] = (
     ("auto_off", "Server", "Server", "/auto off – Deaktiviert geplante Neustarts", "/auto off – Disables scheduled restarts"),
     ("ftp_status", "Server", "Server", "/ftp_status – Testet die FTP-Verbindung", "/ftp_status – Tests the FTP connection"),
     ("test", "Server", "Server", "/test – Postet Test-Events in die Feed-Channels", "/test – Posts test events into the feed channels"),
+    ("online", "Server", "Server", "/online – Zeigt privat, wer gerade online ist", "/online – Shows privately who is online"),
     ("zone_list", "Zonen", "Zones", "/zone list – Zeigt alle Zonen", "/zone list – Shows all zones"),
     ("zone_allowlist_add", "Zonen", "Zones", "/zone allowlist add – Spieler in Zone ignorieren", "/zone allowlist add – Ignores a player in a zone"),
     ("zone_allowlist_remove", "Zonen", "Zones", "/zone allowlist remove – Spieler wieder melden", "/zone allowlist remove – Reports a player again"),
@@ -57996,26 +57997,45 @@ async def guild_seen_players(request: web.Request) -> web.Response:
 #  Permissions → Subcommand Permissions: welche Rolle/Person darf welchen
 #  admin-gesperrten Befehl ausfuehren (siehe ``_subcmd_allowed`` weiter oben).
 # ──────────────────────────────────────────────────────────────────────────
-def _subcmd_target_name(conn: ServerConnection, target: str) -> Optional[str]:
-    """Anzeigename einer Rolle/Person – None, wenn die Guild dem Bot gerade
-    nicht bekannt ist (dann zeigt das Dashboard die rohe ID)."""
-    if bot is None or not conn.guild_id:
-        return None
-    guild = bot.get_guild(int(conn.guild_id))
-    if guild is None:
-        return None
+async def _perm_ziel(conn: ServerConnection, target: str) -> Dict[str, Any]:
+    """Anzeigename einer Rolle/Person in einem der Discord-Server dieses Kunden.
+
+    ``fehlt`` = steht auf keinem davon: der Eintrag wirkt dann nicht. Das wird nur behauptet, wenn der Bot
+    alle Discord-Server gerade kennt. Bei Personen kommt der Name dann direkt von Discord, damit man sieht,
+    WELCHES Konto eingetragen ist (oft ein altes oder zweites)."""
     kind, _, raw_id = target.partition(":")
-    try:
-        rid = int(raw_id)
-    except (TypeError, ValueError):
-        return None
-    if kind == "role":
-        rolle = guild.get_role(rid)
-        return rolle.name if rolle else None
+    leer = {"name": None, "fehlt": False}
+    if bot is None or not raw_id.isdigit() or not conn.guild_ids:
+        return leer
+    rid = int(raw_id)
+    guilds = [bot.get_guild(int(g)) for g in conn.guild_ids]
+    for guild in guilds:
+        if guild is None:
+            continue
+        if kind == "role":
+            treffer = guild.get_role(rid)
+            if treffer:
+                return {"name": treffer.name, "fehlt": False}
+            continue
+        treffer = guild.get_member(rid)
+        if treffer is None:
+            # Der Zwischenspeicher kann lueckenhaft sein - vor einer Warnung bei Discord nachfragen.
+            try:
+                treffer = await asyncio.wait_for(guild.fetch_member(rid), 5)
+            except discord.NotFound:
+                continue
+            except Exception:  # noqa: BLE001 – Discord gerade nicht erreichbar: nichts behaupten
+                return leer
+        return {"name": str(treffer), "fehlt": False}
+    if None in guilds:
+        return leer
+    konto = None
     if kind == "user":
-        member = guild.get_member(rid)
-        return str(member) if member else None
-    return None
+        try:
+            konto = await asyncio.wait_for(bot.fetch_user(rid), 5)
+        except Exception:  # noqa: BLE001 – Konto geloescht oder Discord nicht erreichbar
+            pass
+    return {"name": str(konto) if konto else None, "fehlt": True}
 
 
 async def api_subcmd_permissions(request: web.Request) -> web.Response:
@@ -58040,7 +58060,7 @@ async def api_subcmd_permissions(request: web.Request) -> web.Response:
             continue
         entries.append({
             "target": target, "type": kind, "id": raw_id,
-            "name": _subcmd_target_name(conn, target),
+            **await _perm_ziel(conn, target),
             "keys": [k for k in keys if k in _SUBCMD_KEYS],
         })
     return ok({"defs": defs, "entries": entries,
@@ -58116,10 +58136,6 @@ def _dash_perm_owner_only(request: web.Request
     return conn, None
 
 
-def _dash_target_name(conn: ServerConnection, target: str) -> Optional[str]:
-    return _subcmd_target_name(conn, target)
-
-
 async def api_dashboard_permissions(request: web.Request) -> web.Response:
     conn, denied = _dash_perm_owner_only(request)
     if denied is not None:
@@ -58140,7 +58156,7 @@ async def api_dashboard_permissions(request: web.Request) -> web.Response:
                 bereinigt[cat] = [a for a in actions if a in gueltige_aktionen]
         entries.append({
             "target": target, "type": kind, "id": raw_id,
-            "name": _dash_target_name(conn, target),
+            **await _perm_ziel(conn, target),
             "perms": bereinigt,
         })
     return ok({"cats": cats, "entries": entries})
@@ -66740,6 +66756,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "3e8f3446b769d3d35f95bf691ffdf82beebbaff95872170c285fb2869780f93f",
     ),
     "app.js": (
+        "cef2ba4c9374223f75e3a6a01cd3b86ffc1ac44c446629d773c66c33b1701ef5",
         "e06e8d4ebb00ba4cd50857fa97a67b484b1848315ef1f5d4d309408cc22d0356",
         "db780a10f183b0cf886e6a128a039f94d30a18744b391af79dc58cc0abe3c537",
         "c9335055b10b3b759b4941b8a9d16ebf12a21d74c8d728e71bc0ab772664ad15",
