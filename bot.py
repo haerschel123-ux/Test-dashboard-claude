@@ -5037,7 +5037,7 @@ class ServerConnection:
         # zurueckspielen koennen.
         "backups",
         # Aufgaben (Tag/Woche/Monat) und der Stand des Wochenrueckblicks gehoeren genau einem Server.
-        "tagesaufgaben", "wochenrueckblick_zuletzt", "geschenke_aus", "saison", "abzeichen",
+        "tagesaufgaben", "wochenrueckblick_zuletzt", "geschenke_aus", "saison", "abzeichen", "loadout_aus",
         # Ban-/Whitelist-Feld auf dem Nitrado-Server: erbt ein Kunde hier die
         # Kategorie oder den Settings-Key eines anderen, liest und beschreibt
         # der Bot auf SEINEM Server das falsche Einstellungsfeld.
@@ -10353,7 +10353,7 @@ def _conn_store(conn: ServerConnection, key: str, value: Any, *, strict: bool = 
     # wortfilter: Regeln mit Mitglieds-IDs gehoeren genau einer Guild - ebenfalls nie nach config.json spiegeln.
     # gluecksrad: Preise mit Rollen-IDs einer Guild - ebenfalls nie nach config.json spiegeln.
     if key in ("eigene_npcs", "airstrikes", "ki_helfer", "airdrop_json", "social_feeds", "wortfilter", "gluecksrad", "live_karte", "kredite",
-               "verifizierung"):
+               "verifizierung", "loadout_aus"):
         return
     if connections.primary() is conn:
         cfg.config[key] = value
@@ -17527,15 +17527,148 @@ async def api_tools_loadout_get(request: web.Request) -> web.Response:
     gameplay, status = await _tools_json_lesen(conn, "cfggameplay.json", loop)
     files: List[str] = []
     presets: Dict[str, Any] = {}
+    zustand: Dict[str, str] = {}
     if status == "ok" and isinstance(gameplay, dict):
-        files = list((gameplay.get("PlayerData") or {}).get("spawnGearPresetFiles") or [])
+        files = _loadout_eingetragen(gameplay)
         for f in files:
-            if not isinstance(f, str):
-                continue
             preset, pstatus = await _tools_json_lesen(conn, f, loop)
-            if pstatus == "ok":
+            zustand[f] = (pstatus if pstatus != "ok" or _ist_gear_preset(preset)
+                          else "gebaeude" if _ist_gebaeude_datei(preset) else "kein_outfit")
+            if zustand[f] == "ok":
                 presets[f] = preset
-    return ok({"files": files, "presets": presets})
+    return ok({"files": files, "presets": presets, "zustand": zustand, "gameplay": status if isinstance(gameplay, dict) or status != "ok" else "kaputt"})
+
+
+_LOADOUT_SUCHE_MAX = 40                                         # so viele Dateien liest die Suche nach ausgeschalteten Outfits hoechstens
+
+
+def _loadout_norm(pfad: str) -> str:
+    """Vergleichsform eines Eintrags: „./custom\\A.json“ und „custom/a.json“ meinen dieselbe Datei."""
+    return re.sub(r"^(?:\./)+", "", str(pfad).replace("\\", "/")).lower()
+
+
+def _loadout_eingetragen(gameplay: Dict[str, Any]) -> List[str]:
+    pdata = gameplay.get("PlayerData")
+    liste = pdata.get("spawnGearPresetFiles") if isinstance(pdata, dict) else None
+    return [f for f in liste if isinstance(f, str) and f.strip()] if isinstance(liste, list) else []
+
+
+def _ist_gear_preset(p: Any) -> bool:
+    """Start-Ausruestung? Im Ordner „custom“ liegen auch andere JSON-Dateien (Gebaeude, Sperrzonen ...)."""
+    return isinstance(p, dict) and not _ist_gebaeude_datei(p) and any(isinstance(p.get(k), list) for k in ("attachmentSlotItemSets", "discreteUnsortedItemSets"))
+
+
+def _ist_gebaeude_datei(p: Any) -> bool:
+    """Eigene Gebaeude/Objekte (Object Spawner): {"Objects": [{"name": ..., "pos": ...}]}."""
+    return isinstance(p, dict) and any(isinstance(v, list) for k, v in p.items() if str(k).lower() == "objects")
+
+
+async def _loadout_kandidaten(conn: ServerConnection, gameplay: Dict[str, Any], loop: Any) -> List[str]:
+    """JSON-Dateien, die ein ausgeschaltetes Outfit sein koennten: aus „custom“, den Ordnern der eingetragenen Outfits und die
+    Dateien, die ueber diese Seite ausgeschaltet wurden. Was in cfggameplay.json anders benutzt wird, faellt heraus."""
+    aktiv = _loadout_eingetragen(gameplay)
+    gemerkt = [f for f in (conn.get("loadout_aus") or []) if isinstance(f, str)]
+    benutzt = {_loadout_norm(f) for f in aktiv}
+    for bereich in gameplay.values():
+        if isinstance(bereich, dict):
+            for k in ("objectSpawnersArr", "playerRestrictedAreaFiles"):
+                benutzt |= {_loadout_norm(f) for f in (bereich.get(k) or []) if isinstance(f, str)} if isinstance(bereich.get(k), list) else set()
+    ordner = {o.lower(): o for o in ["custom"] + [_loadout_ordner(f) for f in aktiv + gemerkt] if o}
+    gefunden: Dict[str, str] = {}
+    for o in ordner.values():
+        voll = _mission_datei_pfad(conn, o)
+        namen = await loop.run_in_executor(None, conn.ftp.list_dir, voll) if voll and conn.ftp is not None else []
+        for n in sorted(x.rsplit("/", 1)[-1] for x in namen):
+            if n.lower().endswith(".json"):
+                gefunden.setdefault(_loadout_norm(f"{o}/{n}"), f"{o}/{n}")
+    for f in gemerkt:
+        gefunden.setdefault(_loadout_norm(f), f)
+    return [f for k, f in gefunden.items() if k not in benutzt]
+
+
+def _loadout_ordner(pfad: str) -> str:
+    """Ordner eines Eintrags relativ zum Missionsordner („“ = direkt darin; der wird nicht durchsucht)."""
+    p = re.sub(r"^(?:\./)+", "", str(pfad).replace("\\", "/"))
+    o = p.rsplit("/", 1)[0] if "/" in p else ""
+    return "" if ".." in o.split("/") or o.startswith("/") else o
+
+
+async def api_tools_loadout_aus(request: web.Request) -> web.Response:
+    """Ausgeschaltete Outfits: Dateien auf dem Server, die nicht in cfggameplay.json stehen."""
+    conn, fehler = _session_conn(request, "tools.loadout")
+    if fehler is None:
+        fehler = await _modul_pruefen("tools.loadout", request, conn)
+    if fehler is None:
+        fehler = await _dash_gate(request, conn, "tools", "view")
+    if fehler is not None:
+        return fehler
+    if not _mission_dir_of(conn):
+        return ok({"files": [], "presets": {}, "uebersprungen": 0})
+    loop = asyncio.get_running_loop()
+    gameplay, status = await _tools_json_lesen(conn, "cfggameplay.json", loop)
+    if status != "ok" or not isinstance(gameplay, dict):
+        return ok({"files": [], "presets": {}, "uebersprungen": 0})
+    alle = await _loadout_kandidaten(conn, gameplay, loop)
+    presets: Dict[str, Any] = {}
+    for f in alle[:_LOADOUT_SUCHE_MAX]:
+        preset, pstatus = await _tools_json_lesen(conn, f, loop)
+        if pstatus == "ok" and _ist_gear_preset(preset):
+            presets[f] = preset
+    return ok({"files": list(presets), "presets": presets, "uebersprungen": max(0, len(alle) - _LOADOUT_SUCHE_MAX)})
+
+
+@_gameplay_tool_locked
+async def api_tools_loadout_aktiv(request: web.Request) -> web.Response:
+    """Outfits ein- und ausschalten: setzt PlayerData.spawnGearPresetFiles. Die Outfit-Dateien selbst bleiben unveraendert."""
+    conn, fehler = _session_conn(request, "tools.loadout")
+    if fehler is None:
+        fehler = await _modul_pruefen("tools.loadout", request, conn)
+    if fehler is None:
+        fehler = await _dash_gate(request, conn, "tools", "edit")
+    if fehler is not None:
+        return fehler
+    if not _mission_dir_of(conn):
+        return err(_TOOL_KEIN_MISSION_ORDNER, 409)
+    data = await body(request)
+    wunsch, stand = data.get("aktiv"), data.get("stand")
+    if not all(isinstance(li, list) and len(li) <= 200 and all(isinstance(f, str) for f in li) for li in (wunsch, stand)):
+        return err("Ungültige Angabe.")
+    fehler = _dash_rate_limited(request, "tools.loadout.aktiv", 5)
+    if fehler is not None:
+        return fehler
+    loop = asyncio.get_running_loop()
+    gameplay, status = await _tools_json_lesen(conn, "cfggameplay.json", loop)
+    if status != "ok" or not isinstance(gameplay, dict):
+        return err("cfggameplay.json fehlt auf dem Server oder ist nicht lesbar.", 502)
+    vorher = _loadout_eingetragen(gameplay)
+    if vorher != stand:
+        return err("Die Liste wurde inzwischen geändert. Öffne den Loadout Generator noch einmal.", 409)
+    soll, war = {_loadout_norm(f) for f in wunsch}, {_loadout_norm(f) for f in vorher}
+    neu = {_loadout_norm(f): f for f in wunsch if _loadout_norm(f) not in war}
+    if neu:
+        bekannt = {_loadout_norm(f): f for f in await _loadout_kandidaten(conn, gameplay, loop)}
+        for k in list(neu):
+            # Nur Dateien, die der Bot selbst gefunden hat, und nur echte Outfits: eine kaputte Datei verdirbt den Spawn.
+            preset, pstatus = await _tools_json_lesen(conn, bekannt[k], loop) if k in bekannt else (None, "missing")
+            if pstatus != "ok" or not _ist_gear_preset(preset):
+                return err(f"„{neu[k]}“ fehlt auf dem Server oder ist kein gültiges Outfit.", 409)
+            neu[k] = bekannt[k]
+    pdata = gameplay.get("PlayerData")
+    if not isinstance(pdata, dict):
+        pdata = gameplay["PlayerData"] = {}
+    alt = pdata.get("spawnGearPresetFiles") if isinstance(pdata.get("spawnGearPresetFiles"), list) else []
+    liste = [f for f in alt if not isinstance(f, str) or not f.strip() or _loadout_norm(f) in soll] + list(neu.values())
+    if liste != alt:
+        pdata["spawnGearPresetFiles"] = liste
+        if not await _tools_datei_schreiben(conn, "cfggameplay.json", json.dumps(gameplay, indent=4, ensure_ascii=False) + "\n", loop):
+            return err("cfggameplay.json konnte nicht gespeichert werden.", 502)
+        aus = [f for f in vorher if _loadout_norm(f) not in soll]
+        gemerkt = {_loadout_norm(f): f for f in (conn.get("loadout_aus") or []) if isinstance(f, str) and _loadout_norm(f) not in soll}
+        gemerkt.update({_loadout_norm(f): f for f in aus})
+        _conn_store(conn, "loadout_aus", list(gemerkt.values())[-100:])
+        _audit_add("dashboard", _audit_actor(_sess_get(request)), "Tool: Spawn-Outfits geschaltet",
+                   f"{len(neu)} an, {len(aus)} aus · {conn.name}")
+    return ok({"files": _loadout_eingetragen(gameplay)})
 
 
 @_gameplay_tool_locked
@@ -17575,7 +17708,16 @@ async def api_tools_loadout_post(request: web.Request) -> web.Response:
     preset.setdefault("discreteUnsortedItemSets", [])
     if not preset["attachmentSlotItemSets"] and not preset["discreteUnsortedItemSets"]:
         return err("Bitte mindestens ein Kleidungsstück oder Item angeben.")
+    if not file_name.lower().endswith(".json") or file_name.startswith("/") or ".." in file_name.replace("\\", "/").split("/"):
+        return err("Ungültiger Dateiname.")
     loop = asyncio.get_running_loop()
+    # Unter dem Namen kann schon eine Gebaeude-Datei liegen (custom/bunker.json) - die darf kein Outfit ueberschreiben.
+    vorhanden, vstatus = await _tools_json_lesen(conn, file_name, loop)
+    if vstatus == "error":
+        return err(f"„{file_name}“ konnte gerade nicht geprüft werden. Bitte noch einmal versuchen.", 502)
+    if vstatus != "missing" and not _ist_gear_preset(vorhanden):
+        return err(f"„{file_name}“ gibt es schon und ist kein Outfit" + (", sondern eine Gebäude-Datei" if _ist_gebaeude_datei(vorhanden) else "")
+                   + ". Bitte einen anderen Namen wählen.", 409)
     if not await _tools_datei_schreiben_wenn(commit, conn, file_name,
             json.dumps(preset, indent=4, ensure_ascii=False) + "\n", loop):
         return err("Preset konnte nicht per FTP gespeichert werden.", 502)
@@ -17587,7 +17729,9 @@ async def api_tools_loadout_post(request: web.Request) -> web.Response:
     if not isinstance(files_list, list):
         files_list = []
         pdata["spawnGearPresetFiles"] = files_list
-    if file_name not in files_list:
+    # Ein ausgeschaltetes Outfit bleibt beim Bearbeiten ausgeschaltet.
+    eingetragen = _loadout_norm(file_name) in {_loadout_norm(f) for f in files_list if isinstance(f, str)}
+    if not eingetragen and not (data.get("aus") is True and data.get("file")):
         files_list.append(file_name)
         if not await _tools_datei_schreiben_wenn(commit, conn, "cfggameplay.json",
                 json.dumps(gameplay, indent=4, ensure_ascii=False) + "\n", loop):
@@ -65714,6 +65858,8 @@ def build_app() -> web.Application:
     r.add_get("/api/tools/meta", api_tools_meta)
     r.add_get("/api/tools/loadout", api_tools_loadout_get)
     r.add_post("/api/tools/loadout", api_tools_loadout_post)
+    r.add_get("/api/tools/loadout/aus", api_tools_loadout_aus)
+    r.add_post("/api/tools/loadout/aktiv", api_tools_loadout_aktiv)
     r.add_get("/api/tools/gaszone", api_tools_gaszone_get)
     r.add_post("/api/tools/gaszone", api_tools_gaszone_post)
     r.add_get("/api/tools/lootexclusion", api_tools_lootexclusion_get)
@@ -66522,6 +66668,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "7669dcb4c7cef2b712482e6d94f94e4a3498a23f60d9bc68d046728b9b420267",
     ),
     "styles.css": (
+        "517c9c2fa025a0a7587fd61a9cc56b03039cef6fa019c9424ff07507d3b9fdea",
         "a1b907812d97cab5559538d9ac817b2d3b1780bcfa92c583d0bbee15f5e42c21",
         "e063140daa349c3b36638da7659819722cd8c5d2effc2000256c626c542af89a",
         "b4382ad8da28f14ec7d1d01a6d6cf78dfe35191dfdc130254b4718e6f2583b14",
@@ -66593,6 +66740,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "3e8f3446b769d3d35f95bf691ffdf82beebbaff95872170c285fb2869780f93f",
     ),
     "app.js": (
+        "e06e8d4ebb00ba4cd50857fa97a67b484b1848315ef1f5d4d309408cc22d0356",
         "db780a10f183b0cf886e6a128a039f94d30a18744b391af79dc58cc0abe3c537",
         "c9335055b10b3b759b4941b8a9d16ebf12a21d74c8d728e71bc0ab772664ad15",
         "06b1a4b8c8157bdf1defa11de521d0428c162fa4493f919bfa1cbe7541be3905",
