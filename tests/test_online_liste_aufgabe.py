@@ -70,6 +70,7 @@ def welt(monkeypatch, tmp_path):
     monkeypatch.setattr(bot, "_DASH_RATE_LIMIT_MAX_SECONDS", 0)
     w = NS(conn=reg._conns["1000"], kanaele={8: Kanal(), 9: Kanal()}, online=3, namen=[])
     w.botti = bot.DayZBot.__new__(bot.DayZBot)
+    w.conn.log_gelesen = True
 
     async def kanal(i):
         return w.kanaele.get(i)
@@ -81,7 +82,7 @@ def welt(monkeypatch, tmp_path):
         return w.online
     w.botti._resolve_channel, w.botti._rehydrate_versuch = kanal, nichts
     monkeypatch.setattr(bot, "_a2s_spielerzahl", zahl)
-    monkeypatch.setattr(bot, "_online_spieler_namen", lambda _p: list(w.namen))
+    monkeypatch.setattr(bot, "_online_namen", lambda _p, _g: list(w.namen))
     start = time.time() - 8 * 900 - 5
     w.task = {"id": 1, "task": "online_list", "initial_execution": start, "next_execution": start + 8 * 900, "interval_seconds": 900,
               "note": "", "channel_ignore": False, "channel_id": "9", "post_wenn_leer": True, "nachricht_ersetzen": True}
@@ -222,25 +223,37 @@ def test_keine_antwort_wird_nicht_als_leerer_server_gepostet(welt):
     assert ch.zaehler == 1 and "0" not in e.title and "niemand" not in e.description.lower() and "nobody" not in e.description.lower()
 
 
-@pytest.mark.parametrize("a2s,nitrado,erwartet", [([None, 4], None, 4), ([0], 9, 0), ([None, None], 5, 5), ([None, None], 0, None),
-                                                  ([None, None], None, None)])
-def test_spielerzahl_fragt_nach(monkeypatch, a2s, nitrado, erwartet):
+@pytest.mark.parametrize("a2s,erwartet", [([None, 4], 4), ([0], 0), ([None, None], None)])
+def test_spielerzahl_fragt_ein_zweites_mal(monkeypatch, a2s, erwartet):
     folge = list(a2s)
 
     async def einmal(_c):
         return folge.pop(0)
-
-    async def get_info():
-        if nitrado is None:
-            raise OSError("weg")
-        return {"query": {"player_current": nitrado}}
     monkeypatch.setattr(bot, "_a2s_spielerzahl", einmal)
-    assert asyncio.run(bot._spielerzahl(NS(name="S", api=NS(get_info=get_info)))) == erwartet and not folge
+    assert asyncio.run(bot._spielerzahl(NS())) == erwartet and not folge
+
+
+def test_direkt_nach_dem_bot_start_wird_erst_das_log_gelesen(welt):
+    welt.conn.log_gelesen = False
+    welt.runde(False)
+    assert not welt.kanaele[9].posts and welt.task["next_execution"] < time.time() + 60
+    welt.conn.log_gelesen, welt.namen = True, ["A", "B", "C"]
+    welt.runde()
+    assert "**C**" in welt.kanaele[9].posts[1].embed.description
+
+
+def test_teilweise_bekannte_namen_erscheinen_sofort(welt):
+    welt.online, welt.namen = 1, ["A"]
+    welt.runde(False)
+    welt.online, welt.namen = 3, ["A", "B"]
+    welt.runde()
+    text = welt.kanaele[9].posts[1].embed.description
+    assert "**B**" in text and "1" in text.split("**B**")[1] and welt.task["next_execution"] < time.time() + 60
 
 
 @pytest.mark.parametrize("felder,erwartet", [({"ftp": None}, "log"), ({"poll_zustand": "Kein Log"}, "log"), ({"hydrated_file": "a.ADM"}, "playerlist"),
                                              ({}, None), ({"hydrated_file": "a.ADM", "parser_hydrated": True}, None)])
 def test_grund_fuer_fehlende_namen(felder, erwartet):
-    c = NS(**{"ftp": 1, "parser": NS(player_positions={}, playerlist_commits=0), "poll_zustand": None, "parser_hydrated": False,
+    c = NS(**{"get": lambda k, d=None: False if k == "log_lesen_via_api" else d, "ftp": 1, "parser": NS(player_positions={}, playerlist_commits=0), "poll_zustand": None, "parser_hydrated": False,
               "hydrated_file": None, **felder})
     assert bot._namen_problem(c) == erwartet

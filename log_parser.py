@@ -324,6 +324,11 @@ class DayZLogParser:
     def _set_position(self, name: str, player_id: Optional[str], pos: str,
                       quelle: str = "position"):
         self._verlauf_merken(name, pos)
+        # Wer nachweislich verbunden ist, bleibt es bis zum Disconnect. Ohne das machte ein Treffer oder ein
+        # Bau-Ereignis aus „verbunden“ eine beilaeufige Position, und der Spieler fiel nach 15 Minuten heraus.
+        if quelle == "position":
+            alt = (self.player_positions.get(name) or {}).get("quelle")
+            quelle = alt if alt in ("connect", "playerlist") else quelle
         self.player_positions[name] = {
             "id": player_id,
             "position": pos.strip(),
@@ -925,7 +930,7 @@ class DayZLogParser:
         if m:
             pos = m.group(3)
             if pos:
-                self._set_position(m.group(1), m.group(2), pos)
+                self._set_position(m.group(1), m.group(2), pos, quelle="connect")
             else:
                 # Ohne pos= trotzdem ins Tracking – sonst fehlt jeder Spieler
                 # in der Online-Liste, dessen Server keine Positions-Zeilen
@@ -1162,7 +1167,8 @@ class DayZLogParser:
                         # weiter als online.
                         self.player_positions.pop(p["name"], None)
                     elif pos_m:
-                        self._set_position(p["name"], p["id"], pos_m.group(1))
+                        self._set_position(p["name"], p["id"], pos_m.group(1),
+                                           quelle="connect" if ctype == "connect" else "position")
                     elif ctype == "connect":
                         # Wie im Haupt-Zweig oben: ohne pos= trotzdem als
                         # online vermerken. "connecting" bewusst nicht – der

@@ -4770,6 +4770,8 @@ class ServerConnection:
         # _poll_zustand_melden) – sonst waere das Terminal bei einem
         # dauerhaft kaputten FTP-Zugang alle 10s vollgeschrieben.
         self.poll_zustand: Optional[str] = None
+        self.log_gelesen: bool = False              # seit dem Bot-Start schon einmal vollstaendig gepollt?
+        self.roster_geladen: bool = False           # gespeicherte Online-Namen nach dem Bot-Start schon uebernommen?
         # Wie oft die Dateigroesse in Folge nicht zu ermitteln war. Ab
         # SIZE_FEHLER_GRENZE wird trotzdem weitergelesen, statt ewig im
         # Ueberspring-Zweig zu haengen (siehe _poll_connection).
@@ -4856,6 +4858,34 @@ class ServerConnection:
         if self._events_lock is None:
             self._events_lock = asyncio.Lock()
         return self._events_lock
+
+    def roster_sichern(self, datei: str) -> None:
+        """Wer gerade verbunden ist, zusammen mit dem Lese-Cursor speichern (ohne Positionen).
+
+        Der Cursor ueberlebt einen Bot-Neustart, die daraus gelernten Namen taten es bisher nicht - alles vor dem
+        Cursor galt als gelesen, und auf Servern ohne PlayerList-Bloecke blieben die Namen dann weg."""
+        if self.parser is None:
+            return
+        self.log_state["roster"] = {"datei": datei, "spieler": {
+            n: {"id": i.get("id"), "quelle": i.get("quelle"), "last_seen": i.get("last_seen")}
+            for n, i in list(self.parser.player_positions.items())[:200]}}
+
+    def roster_laden(self, datei: str, max_luecke: float) -> None:
+        """Einmal je Bot-Start: gespeicherte Namen uebernehmen - nur wenn der Cursor genau dort weiterliest."""
+        if self.roster_geladen:
+            return
+        self.roster_geladen = True
+        stand, cursor = self.log_state.get("roster"), self.log_state.get("current") or {}
+        if (self.parser is None or self.parser.player_positions or not isinstance(stand, dict)
+                or stand.get("datei") != datei or cursor.get("file") != datei
+                or time.time() - float(self.log_state.get("last_poll_ts") or 0) > max_luecke):
+            return
+        for n, i in (stand.get("spieler") or {}).items():
+            if isinstance(i, dict):
+                self.parser.player_positions[str(n)] = {"id": i.get("id"), "position": None,
+                                                        "last_seen": i.get("last_seen"), "quelle": i.get("quelle")}
+        self.roster_quelle_datei = datei
+        self.roster_quelle_ts = time.time()
 
     def online_zustand_zuruecksetzen(self, grund: str) -> None:
         """Roster UND alle zugehoerigen Hydrierungs-Felder gemeinsam leeren.
@@ -5833,6 +5863,11 @@ async def _betreiber_alarm(text: str, farbe: int = 0xE67E22) -> None:
 #  ermittelt, siehe dortiger Kommentar).
 def _log_lesen_via_api(conn: "ServerConnection") -> bool:
     return bool(conn.get("log_lesen_via_api", True)) and conn.api is not None
+
+
+def _log_zugang(conn: "ServerConnection") -> bool:
+    """Kann der Bot das Server-Log lesen? Ueber den Nitrado-Token geht das auch ganz ohne FTP-Verbindung."""
+    return conn.ftp is not None or (_log_lesen_via_api(conn) and bool(conn.get("ftp_log_dir")))
 
 
 def _api_pfad(conn: "ServerConnection", ftp_pfad: str) -> str:
@@ -7026,7 +7061,7 @@ class DayZBot(discord.Client):
         """
         aufgaben = []
         for conn in connections.all():
-            if conn.ftp is None:
+            if not _log_zugang(conn):
                 await _poll_zustand_melden(conn, "kein FTP aufgebaut (Zugangsdaten "
                                            "unvollständig oder Verbindung noch nicht eingerichtet)")
                 continue
@@ -7049,6 +7084,7 @@ class DayZBot(discord.Client):
         abbrechen."""
         try:
             await self._poll_connection(conn)
+            conn.log_gelesen = conn.log_gelesen or not conn.poll_zustand
         except Exception as e:  # noqa: BLE001 – ein Server darf die anderen nicht stoppen
             log.error(f"[POLL] {conn.name}: {e}")
             await self._check_ftp_health(conn)
@@ -7199,6 +7235,7 @@ class DayZBot(discord.Client):
             # Eigenes try: die Hydrierung ist eine Zugabe – schlaegt sie fehl,
             # darf sie NICHT den ganzen Zyklus samt Feed-Posts kosten.
             zyklus_start = time.time()
+            conn.roster_laden(latest, max(1, int(conn.get("max_backlog_minutes", 10))) * 60)
             try:
                 await self._hydrate_online_state(conn, latest, loop)
             except Exception as e:  # noqa: BLE001
@@ -7474,6 +7511,7 @@ class DayZBot(discord.Client):
 
             # Zustand auch bei reiner Rotation (ohne neuen Inhalt) speichern
             conn.log_state["current"] = state
+            conn.roster_sichern(state["file"])
             conn.log_state["last_poll_ts"] = now
             connections.save()
             _adj_poll(conn, restart_detected)      # Cursor ist gespeichert: Neustart jetzt verbuchen (nie doppelt)
@@ -8675,6 +8713,7 @@ class DayZBot(discord.Client):
             roh_namen = sorted(positions)
             namen = _online_spieler_namen(positions)
             gesamt = await _spielerzahl(conn)
+            namen = _online_namen(positions, gesamt)
             if gesamt == 0:
                 # NUR die Anzeige dieses einen Durchlaufs leeren, NICHT den
                 # Live-Roster. Frueher stand hier ein
@@ -8704,7 +8743,7 @@ class DayZBot(discord.Client):
                 async with conn.hydrate_lock:
                     positions = dict(conn.parser.player_positions) if conn.parser else {}
                 roh_namen = sorted(positions)
-                namen = _online_spieler_namen(positions)
+                namen = _online_namen(positions, gesamt)
             # Beweist im Serverlog, WAS die Online-Liste in dem Moment wusste,
             # in dem sie gepostet hat: die Zahl vom Server (A2S) gegen die
             # Namen aus dem Log-Tracking. Stehen hier dauerhaft "A2S=1" und
@@ -8730,15 +8769,17 @@ class DayZBot(discord.Client):
             # "_online_faellig_seit" gemerkt, gerade weil next_execution bei
             # jedem Warteversuch ueberschrieben wird.
             # Antwortet der Server gar nicht (z. B. mitten im Neustart), ist das keine „0“: ebenfalls kurz abwarten.
-            unbekannt = gesamt is None and not namen
+            # Ebenso direkt nach dem Bot-Start, solange das Log noch gar nicht gelesen wurde.
+            unbekannt = not namen and (gesamt is None or (gesamt > 0 and not conn.log_gelesen))
             if unbekannt or (gesamt is not None and gesamt > 0 and len(namen) != gesamt):
                 seit = float(task.get("_online_faellig_seit") or task.get("next_execution") or jetzt)
                 if "_online_faellig_seit" not in task:
                     task["_online_faellig_seit"] = seit
                 if jetzt - seit < _ONLINE_LISTE_MAX_WARTE_SEKUNDEN:
                     task["next_execution"] = jetzt + _ONLINE_LISTE_RETRY_SEKUNDEN
-                    if task.get("nachricht_ersetzen") and not task.get("letzte_nachricht_id") and not unbekannt:
-                        # Noch gar keine Nachricht da: gleich posten, was bekannt ist. Die Namen traegt der
+                    if (task.get("nachricht_ersetzen") and not unbekannt
+                            and (namen or not task.get("letzte_nachricht_id"))):
+                        # Noch gar keine Nachricht da oder erst ein Teil der Namen: gleich zeigen, was bekannt ist. Die Namen traegt der
                         # naechste Versuch in dieselbe Nachricht ein - stumm warten saehe nach „kaputt“ aus.
                         geklappt, msg = await self._online_liste_ersetzen(conn, task, namen, gesamt)
                         return geklappt, msg, False
@@ -9124,7 +9165,7 @@ class DayZBot(discord.Client):
         (``_HYDRATE_WIEDERHOLUNG``): auf einem Server ohne PlayerList-Blöcke
         würde sonst jede fällige Online-Aufgabe erneut die halbe ADM ziehen.
         """
-        if conn.ftp is None or conn.parser is None:
+        if not _log_zugang(conn) or conn.parser is None:
             return False
         log_dir = conn.get("ftp_log_dir")
         if not log_dir:
@@ -9185,7 +9226,7 @@ class DayZBot(discord.Client):
                 and jetzt - conn.hydrate_versuch_ts < _HYDRATE_WIEDERHOLUNG):
             return False
         conn.hydrate_versuch_ts = jetzt
-        if conn.parser is None or conn.ftp is None:
+        if conn.parser is None or not _log_zugang(conn):
             return False
 
         async with conn.hydrate_lock:
@@ -9218,11 +9259,17 @@ class DayZBot(discord.Client):
         else:
             fenster = _HYDRATE_FENSTER
 
+        gelesen: Optional[List[str]] = None
         for weite in fenster:
             start = 0 if groesse is None else max(0, int(groesse) - int(weite))
             conn.last_read_versuch_ts = time.time()
             inhalt, _neu = await _log_lesen_bereich(conn, latest, start, groesse)
             if inhalt is None:
+                # Nach einem Lesefehler nicht fuenf Minuten ohne Namen dastehen.
+                conn.hydrate_versuch_ts = time.time() - _HYDRATE_WIEDERHOLUNG + 30
+                if gelesen is not None:
+                    zeilen = gelesen            # das kleinere Fenster ging: besser als nichts
+                    break
                 conn.last_read_status = "FTP-Fehler beim Hydrieren"
                 log.warning(f"[HYDRATE] {conn.name}: {latest} ab Offset {start} nicht lesbar.")
                 return False
@@ -9232,6 +9279,7 @@ class DayZBot(discord.Client):
                 # Das Fenster faengt mitten in einer Zeile an – dieses Bruchstueck
                 # waere kein gueltiger Log-Eintrag und muss weg.
                 zeilen = zeilen[1:]
+            gelesen = zeilen
             idx = DayZLogParser.letzter_vollstaendiger_block(zeilen)
             if idx is None:
                 continue          # angeschnitten oder keiner drin -> groesser lesen
@@ -11437,22 +11485,27 @@ async def _a2s_spielerzahl(conn: ServerConnection) -> Optional[int]:
 
 
 async def _spielerzahl(conn: ServerConnection) -> Optional[int]:
-    """Spielerzahl fuer die Online-Liste. ``None`` = wirklich unbekannt, NIE gleichbedeutend mit 0.
+    """Spielerzahl fuer die Online-Liste. ``None`` = keine Antwort, NIE gleichbedeutend mit 0.
 
-    Die Abfrage laeuft ueber UDP: ein einziges verlorenes Paket ist normal. Deshalb ein zweiter Versuch und
-    danach Nitrado. Deren 0 zaehlt nicht - die steht dort auch, wenn Nitrado den Server selbst nicht erreicht."""
-    for _ in range(2):
-        anzahl = await _a2s_spielerzahl(conn)
-        if anzahl is not None:
-            return anzahl
-    if conn.api is None:
-        return None
-    try:
-        info = await asyncio.wait_for(conn.api.get_info(), 10)
-        return int(((info or {}).get("query") or {}).get("player_current") or 0) or None
-    except Exception as e:  # noqa: BLE001 – Zugabe, darf den Post nie kippen
-        log.debug(f"[ONLINE] Nitrado-Spielerzahl ({conn.name}): {type(e).__name__}")
-        return None
+    Die Abfrage laeuft ueber UDP: ein einziges verlorenes Paket ist normal, deshalb ein zweiter Versuch. Bewusst kein
+    Rueckfall auf Nitrado: dort steht waehrend eines Neustarts noch die Zahl von vorher („6 Spieler“, Server offline)."""
+    anzahl = await _a2s_spielerzahl(conn)
+    return anzahl if anzahl is not None else await _a2s_spielerzahl(conn)
+
+
+def _online_namen(positions: Dict[str, Dict], gesamt: Optional[int]) -> List[str]:
+    """Namen fuer die Online-Liste, abgeglichen mit der Spielerzahl des Servers.
+
+    Meldet der Server mehr Spieler als Namen „sicher“ sind, zaehlen auch die zuletzt gesehenen: wer sich abgemeldet
+    hat, ist laengst aus ``positions`` entfernt - ohne Abmeldung war er nur eine Weile unauffaellig."""
+    namen = _online_spieler_namen(positions)
+    fehlen = (gesamt or 0) - len(namen)
+    if fehlen <= 0:
+        return namen
+    bekannt = set(namen)
+    weitere = [n for n in _online_spieler_namen(positions, max_age_seconds=_ONLINE_CONNECT_MAX_ALTER) if n not in bekannt]
+    weitere.sort(key=lambda n: str(positions[n].get("last_seen") or ""), reverse=True)
+    return sorted(namen + weitere[:fehlen], key=str.lower)
 
 
 def _online_spieler_namen(positions: Dict[str, Dict],
@@ -11541,6 +11594,9 @@ def _online_liste_embed(conn: ServerConnection, namen: List[str],
                       + (_tx(sprache, " (Namen zu lang für einen Post)", " (names too long for one post)")
                          if abgeschnitten else ""))
     if zeilen:
+        offen = anzahl - len(namen)
+        if offen > 0:
+            zeilen.append(_tx(sprache, f"*+ {offen} weitere, Name noch nicht bekannt*", f"*+ {offen} more, name not known yet*"))
         beschreibung = "\n".join(zeilen)
     elif anzahl > 0:
         # anzahl kommt von A2S (siehe oben) und hat Vorrang - "niemand
@@ -13587,12 +13643,13 @@ async def cmd_online(interaction: discord.Interaction,
     positions = dict(conn.parser.player_positions) if conn.parser else {}
     namen = _online_spieler_namen(positions)
     gesamt = await _spielerzahl(conn)
+    namen = _online_namen(positions, gesamt)
     if gesamt == 0:
         namen = []
     elif gesamt is not None and len(namen) != gesamt:
         await bot._rehydrate_versuch(conn)
         positions = dict(conn.parser.player_positions) if conn.parser else {}
-        namen = _online_spieler_namen(positions)
+        namen = _online_namen(positions, gesamt)
     embed = _online_liste_embed(conn, namen, "", gesamt, _sprache(interaction))
     await interaction.followup.send(embed=embed, ephemeral=True)
 
@@ -49231,7 +49288,7 @@ def _online_quellen(positions: Dict[str, Dict]) -> Dict[str, int]:
 def _diagnose_ampel(conn: ServerConnection) -> Dict[str, str]:
     """Eine Zeile Klartext-Ursache statt vieler Einzelfelder, die der
     Betreiber selbst zusammenreimen muesste."""
-    if conn.ftp is None:
+    if not _log_zugang(conn):
         return {"status": "rot", "grund": "Kein FTP aufgebaut – Zugangsdaten "
                                           "unvollständig oder Verbindung noch nicht eingerichtet."}
     if conn.guild_id is None:
@@ -57597,7 +57654,7 @@ def _aufgabe_kanal_problem(t: Dict) -> Optional[str]:
 def _namen_problem(conn: ServerConnection) -> Optional[str]:
     """Warum der Online-Liste die Namen fehlen: ``log`` (Log nicht lesbar), ``playerlist`` (steht nicht im Log) oder None."""
     parser = conn.parser
-    if conn.ftp is None or parser is None or conn.poll_zustand:
+    if not _log_zugang(conn) or parser is None or conn.poll_zustand:
         return "log"
     if parser.player_positions or parser.playerlist_commits or conn.parser_hydrated:
         return None
