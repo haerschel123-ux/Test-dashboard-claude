@@ -8735,6 +8735,11 @@ class DayZBot(discord.Client):
                     task["_online_faellig_seit"] = seit
                 if jetzt - seit < _ONLINE_LISTE_MAX_WARTE_SEKUNDEN:
                     task["next_execution"] = jetzt + _ONLINE_LISTE_RETRY_SEKUNDEN
+                    if task.get("nachricht_ersetzen") and not task.get("letzte_nachricht_id"):
+                        # Noch gar keine Nachricht da: gleich posten, was bekannt ist. Die Namen traegt der
+                        # naechste Versuch in dieselbe Nachricht ein - stumm warten saehe nach „kaputt“ aus.
+                        geklappt, msg = await self._online_liste_ersetzen(conn, task, namen, gesamt)
+                        return geklappt, msg, False
                     return (True, _ft(conn, "Namen laut Log-Tracking noch nicht bekannt – "
                                             "warte auf den nächsten PlayerList-Block.",
                                       "Names not known from log tracking yet – "
@@ -8749,7 +8754,9 @@ class DayZBot(discord.Client):
                 # weiteren bleiben im urspruenglichen Zeitraster.
                 anker = task.pop("_online_faellig_seit")
                 schritt = max(60, int(task.get("interval_seconds", 60)))
-                task["next_execution"] = _scheduled_task_vorwaerts(anker, schritt, jetzt) + schritt
+                task["next_execution"] = _scheduled_task_vorwaerts(anker, schritt, jetzt)
+                if not task.get("nachricht_ersetzen"):      # eine bearbeitete Nachricht ist nie doppelt
+                    task["next_execution"] += schritt
             if not namen and not gesamt and not task.get("post_wenn_leer"):
                 # ``False`` statt ``None``: der Aufrufer soll HIER GAR NICHTS
                 # posten, auch keine allgemeine "erledigt"-Bestaetigung -
@@ -8834,7 +8841,15 @@ class DayZBot(discord.Client):
         # inzwischen fuenf meldet.
         if (nachricht_id and task.get("letzte_spieler") == namen
                 and task.get("letzte_anzahl") == gesamt):
-            return True, "Liste unverändert – keine Nachricht bearbeitet"
+            # Nur wenn es die Nachricht in DIESEM Channel noch gibt: nach einem Channel-Wechsel oder wenn sie
+            # jemand geloescht hat, bliebe der Channel sonst leer, bis sich die Liste aendert.
+            try:
+                await ch.fetch_message(int(nachricht_id))
+                return True, "Liste unverändert – keine Nachricht bearbeitet"
+            except discord.NotFound:
+                nachricht_id = None
+            except discord.HTTPException:
+                return True, "Liste unverändert – keine Nachricht bearbeitet"
         embed = _mit_symbolen(_online_liste_embed(conn, namen, str(task.get("note") or ""), gesamt))
         if nachricht_id:
             try:
@@ -8846,7 +8861,15 @@ class DayZBot(discord.Client):
             except (discord.NotFound, discord.Forbidden, discord.HTTPException) as e:
                 log.warning(f"[AUTO-AUFGABEN] {conn.name}: Online-Liste-Nachricht "
                            f"nicht bearbeitbar ({e}) – poste neu.")
-        neue = await ch.send(embed=embed)
+        try:
+            neue = await ch.send(embed=embed)
+        except discord.HTTPException as e:
+            # Nicht durchreichen: das braeche die Runde ab und hielte auch die anderen Aufgaben dieses Servers auf.
+            log.warning(f"[AUTO-AUFGABEN] {conn.name}: Online-Liste nicht postbar ({e}).")
+            return False, _ft(conn, "Der Bot darf in diesem Channel nicht schreiben." if isinstance(e, discord.Forbidden)
+                              else "Discord hat die Nachricht nicht angenommen.",
+                              "The bot is not allowed to post in this channel." if isinstance(e, discord.Forbidden)
+                              else "Discord did not accept the message.")
         task["letzte_nachricht_id"] = str(neue.id)
         task["letzte_spieler"] = namen
         task["letzte_anzahl"] = gesamt
@@ -57512,6 +57535,20 @@ async def post_ticket_close(request: web.Request) -> web.Response:
 # ══════════════════════════════════════════════════════════════
 #  Auto-Aufgaben (Scheduled Tasks): mehrere geplante Aufgaben je Server
 # ══════════════════════════════════════════════════════════════
+def _aufgabe_kanal_problem(t: Dict) -> Optional[str]:
+    """Warum der Melde-Channel einer Aufgabe nicht geht: ``fehlt``, ``rechte`` oder None (geht / gerade nicht pruefbar)."""
+    if t.get("channel_ignore") or not t.get("channel_id") or bot is None:
+        return None
+    try:
+        ch = bot.get_channel(int(t["channel_id"]))
+        if ch is None:
+            return "fehlt" if bot.is_ready() else None
+        rechte = ch.permissions_for(ch.guild.me)
+        return None if rechte.view_channel and rechte.send_messages and rechte.embed_links else "rechte"
+    except Exception:  # noqa: BLE001 – nur ein Hinweis, darf die Liste nie verhindern
+        return None
+
+
 def _scheduled_task_payload(t: Dict) -> Dict[str, Any]:
     meta = SCHEDULED_TASK_TYPES.get(t.get("task"), {})
     return {
@@ -57526,6 +57563,8 @@ def _scheduled_task_payload(t: Dict) -> Dict[str, Any]:
         "channel_pflicht": bool(meta.get("channel_pflicht")),
         "post_wenn_leer": bool(t.get("post_wenn_leer")),
         "nachricht_ersetzen": bool(t.get("nachricht_ersetzen")),
+        "kanal_problem": _aufgabe_kanal_problem(t),
+        "wartet_auf_namen": t.get("task") == "online_list" and "_online_faellig_seit" in t,
         **_rotation_payload(t),
     }
 
@@ -57762,7 +57801,14 @@ async def update_scheduled_task(request: web.Request) -> web.Response:
     zeit_geaendert = (werte["initial_execution"] != task.get("initial_execution")
                       or werte["interval_seconds"] != task.get("interval_seconds")
                       or werte.get("steps") != task.get("steps"))
+    kanal_neu = str(werte.get("channel_id") or "") != str(task.get("channel_id") or "")
+    ersetzen_neu = werte["nachricht_ersetzen"] and not task.get("nachricht_ersetzen")
     task.update(werte)
+    if kanal_neu or zeit_geaendert:
+        task.pop("_online_faellig_seit", None)
+    if kanal_neu:
+        for k in ("letzte_nachricht_id", "letzte_spieler", "letzte_anzahl"):     # gehoert zum alten Channel
+            task.pop(k, None)
     if zeit_geaendert and task.get("task") == "map_rotation":
         task["step_index"] = 0                      # geänderter Plan beginnt wieder beim ersten Schritt
         task["fehlversuche"] = 0
@@ -57773,6 +57819,11 @@ async def update_scheduled_task(request: web.Request) -> web.Response:
         task.pop("quelle", None)
     if zeit_geaendert:
         task["next_execution"] = werte["initial_execution"]
+    elif task.get("task") == "online_list" and (kanal_neu or ersetzen_neu) and werte["initial_execution"] <= time.time():
+        # Neuer Channel: gleich posten statt erst zum naechsten Termin. Auf den letzten Termin zurueckgestellt,
+        # damit das Zeitraster (:00/:15/...) erhalten bleibt.
+        schritt = max(60, werte["interval_seconds"])
+        task["next_execution"] = _scheduled_task_vorwaerts(werte["initial_execution"], schritt) - schritt
     _scheduled_tasks_save(_c)
     return ok(_scheduled_task_payload(task))
 
@@ -66684,6 +66735,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "7669dcb4c7cef2b712482e6d94f94e4a3498a23f60d9bc68d046728b9b420267",
     ),
     "styles.css": (
+        "8aed193f7ac67df5d74965fce868c1e9ec5b84f764b3dd6e46dd45e896ca2a41",
         "517c9c2fa025a0a7587fd61a9cc56b03039cef6fa019c9424ff07507d3b9fdea",
         "a1b907812d97cab5559538d9ac817b2d3b1780bcfa92c583d0bbee15f5e42c21",
         "e063140daa349c3b36638da7659819722cd8c5d2effc2000256c626c542af89a",
@@ -66756,6 +66808,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "3e8f3446b769d3d35f95bf691ffdf82beebbaff95872170c285fb2869780f93f",
     ),
     "app.js": (
+        "dbad0b2b7a8645615d6fe9e3ea304f6def98abb3e0f05ae58430ed2d972ea177",
         "cef2ba4c9374223f75e3a6a01cd3b86ffc1ac44c446629d773c66c33b1701ef5",
         "e06e8d4ebb00ba4cd50857fa97a67b484b1848315ef1f5d4d309408cc22d0356",
         "db780a10f183b0cf886e6a128a039f94d30a18744b391af79dc58cc0abe3c537",
