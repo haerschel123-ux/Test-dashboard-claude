@@ -17,9 +17,27 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import bot
 
 
+def _fehler(art, status):
+    return art(MagicMock(status=status, reason="x"), "x")
+
+
 class Kanal:
-    def __init__(self, rechte=True):
-        self.rechte, self.posts, self.guild = rechte, {}, NS(me=1)
+    def __init__(self, rechte=True, verlauf=True):
+        self.rechte, self.verlauf, self.posts, self.guild = rechte, verlauf, {}, NS(me=1)
+        self.zaehler, self.stoerung = 0, None
+
+    def get_partial_message(self, i):
+        async def edit(embed=None):
+            if self.stoerung:
+                raise self.stoerung
+            if i not in self.posts:
+                raise _fehler(bot.discord.NotFound, 404)
+            self.posts[i].embed = embed
+
+        async def delete():
+            if self.posts.pop(i, None) is None:
+                raise _fehler(bot.discord.NotFound, 404)
+        return NS(edit=edit, delete=delete)
 
     def permissions_for(self, _m):
         return NS(view_channel=True, send_messages=self.rechte, embed_links=True)
@@ -27,15 +45,14 @@ class Kanal:
     async def send(self, embed=None, **_k):
         if not self.rechte:
             raise bot.discord.Forbidden(MagicMock(status=403, reason="x"), "Missing Access")
-        m = NS(id=len(self.posts) + 1, embed=embed)
-
-        async def edit(embed=None):
-            m.embed = embed
-        m.edit = edit
+        self.zaehler += 1
+        m = NS(id=self.zaehler, embed=embed)
         self.posts[m.id] = m
         return m
 
     async def fetch_message(self, i):
+        if not self.verlauf:
+            raise _fehler(bot.discord.Forbidden, 403)
         if i not in self.posts:
             raise bot.discord.NotFound(MagicMock(status=404, reason="x"), "x")
         return self.posts[i]
@@ -96,6 +113,48 @@ def test_ohne_ersetzen_wird_weiter_kurz_gewartet(welt):
     assert not welt.kanaele[9].posts and bot._scheduled_task_payload(welt.task)["wartet_auf_namen"] is True
 
 
+@pytest.mark.parametrize("verlauf", [True, False])
+def test_ohne_recht_auf_den_verlauf_bleibt_es_eine_nachricht(welt, verlauf):
+    ch = welt.kanaele[9] = Kanal(verlauf=verlauf)
+    for online, namen in ((5, []), (0, []), (2, ["A", "B"]), (2, ["A", "B"]), (1, ["A"])):
+        welt.online, welt.namen = online, namen
+        welt.runde()
+    assert ch.zaehler == 1 and "**A**" in ch.posts[1].embed.description
+
+
+def test_neu_angelegte_aufgabe_ersetzt_die_alte_nachricht(welt):
+    welt.online, welt.namen = 1, ["A"]
+    welt.runde(False)
+    frisch = {k: v for k, v in welt.task.items() if not k.startswith(("letzte_", "_"))}
+    welt.task = frisch
+    welt.conn.set("scheduled_tasks", [frisch])
+    welt.online, welt.namen = 0, []
+    welt.runde()
+    posts = welt.kanaele[9].posts
+    assert list(posts) == [2] and "0" in posts[2].embed.title                 # genau eine, und zwar die neue
+
+
+def test_nachricht_einer_anderen_aufgabe_bleibt_stehen(welt):
+    welt.online, welt.namen = 1, ["A"]
+    zweite = {**welt.task, "id": 2}
+    welt.conn.set("scheduled_tasks", [welt.task, zweite])
+    welt.runde(False)
+    assert len(welt.kanaele[9].posts) == 2
+
+
+def test_discord_stoerung_fuehrt_nicht_zu_doppelten(welt):
+    ch = welt.kanaele[9]
+    welt.online, welt.namen = 1, ["A"]
+    welt.runde(False)
+    ch.stoerung = _fehler(bot.discord.HTTPException, 503)
+    welt.online, welt.namen = 0, []
+    welt.runde()
+    assert ch.zaehler == 1
+    ch.stoerung = None
+    welt.runde()
+    assert ch.zaehler == 1 and "0" in ch.posts[1].embed.title
+
+
 @pytest.mark.parametrize("fall", ["geloescht", "anderer_channel"])
 def test_fehlende_nachricht_wird_trotz_gleicher_liste_neu_gepostet(welt, fall):
     welt.online, welt.namen = 1, ["A"]
@@ -146,3 +205,42 @@ def test_neuer_channel_postet_gleich_und_bleibt_im_zeitraster(monkeypatch, welt)
     assert welt.task["next_execution"] <= time.time() and welt.im_raster()
     welt.runde(False)
     assert len(welt.kanaele[8].posts) == 1 and welt.im_raster() and welt.task["next_execution"] > time.time()
+
+
+# ── „Keine Antwort“ ist nicht „0 Spieler“ ─────────────────────────────────────
+def test_keine_antwort_wird_nicht_als_leerer_server_gepostet(welt):
+    ch = welt.kanaele[9]
+    welt.online, welt.namen = 1, ["A"]
+    welt.runde(False)
+    welt.online, welt.namen = None, []
+    welt.runde()
+    assert "**A**" in ch.posts[1].embed.description                            # Nachricht bleibt erst einmal stehen
+    assert welt.task["next_execution"] < time.time() + 60
+    welt.task["_online_faellig_seit"] = time.time() - 700                     # laenger als 10 Minuten keine Antwort
+    welt.runde()
+    e = ch.posts[1].embed
+    assert ch.zaehler == 1 and "0" not in e.title and "niemand" not in e.description.lower() and "nobody" not in e.description.lower()
+
+
+@pytest.mark.parametrize("a2s,nitrado,erwartet", [([None, 4], None, 4), ([0], 9, 0), ([None, None], 5, 5), ([None, None], 0, None),
+                                                  ([None, None], None, None)])
+def test_spielerzahl_fragt_nach(monkeypatch, a2s, nitrado, erwartet):
+    folge = list(a2s)
+
+    async def einmal(_c):
+        return folge.pop(0)
+
+    async def get_info():
+        if nitrado is None:
+            raise OSError("weg")
+        return {"query": {"player_current": nitrado}}
+    monkeypatch.setattr(bot, "_a2s_spielerzahl", einmal)
+    assert asyncio.run(bot._spielerzahl(NS(name="S", api=NS(get_info=get_info)))) == erwartet and not folge
+
+
+@pytest.mark.parametrize("felder,erwartet", [({"ftp": None}, "log"), ({"poll_zustand": "Kein Log"}, "log"), ({"hydrated_file": "a.ADM"}, "playerlist"),
+                                             ({}, None), ({"hydrated_file": "a.ADM", "parser_hydrated": True}, None)])
+def test_grund_fuer_fehlende_namen(felder, erwartet):
+    c = NS(**{"ftp": 1, "parser": NS(player_positions={}, playerlist_commits=0), "poll_zustand": None, "parser_hydrated": False,
+              "hydrated_file": None, **felder})
+    assert bot._namen_problem(c) == erwartet

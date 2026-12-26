@@ -5037,7 +5037,7 @@ class ServerConnection:
         # zurueckspielen koennen.
         "backups",
         # Aufgaben (Tag/Woche/Monat) und der Stand des Wochenrueckblicks gehoeren genau einem Server.
-        "tagesaufgaben", "wochenrueckblick_zuletzt", "geschenke_aus", "saison", "abzeichen", "loadout_aus",
+        "tagesaufgaben", "wochenrueckblick_zuletzt", "geschenke_aus", "saison", "abzeichen", "loadout_aus", "online_liste_nachrichten",
         # Ban-/Whitelist-Feld auf dem Nitrado-Server: erbt ein Kunde hier die
         # Kategorie oder den Settings-Key eines anderen, liest und beschreibt
         # der Bot auf SEINEM Server das falsche Einstellungsfeld.
@@ -8674,7 +8674,7 @@ class DayZBot(discord.Client):
                 positions = dict(conn.parser.player_positions) if conn.parser else {}
             roh_namen = sorted(positions)
             namen = _online_spieler_namen(positions)
-            gesamt = await _a2s_spielerzahl(conn)
+            gesamt = await _spielerzahl(conn)
             if gesamt == 0:
                 # NUR die Anzeige dieses einen Durchlaufs leeren, NICHT den
                 # Live-Roster. Frueher stand hier ein
@@ -8729,13 +8729,15 @@ class DayZBot(discord.Client):
             # urspruengliche Faelligkeitszeitpunkt bleibt in
             # "_online_faellig_seit" gemerkt, gerade weil next_execution bei
             # jedem Warteversuch ueberschrieben wird.
-            if gesamt is not None and gesamt > 0 and len(namen) != gesamt:
+            # Antwortet der Server gar nicht (z. B. mitten im Neustart), ist das keine „0“: ebenfalls kurz abwarten.
+            unbekannt = gesamt is None and not namen
+            if unbekannt or (gesamt is not None and gesamt > 0 and len(namen) != gesamt):
                 seit = float(task.get("_online_faellig_seit") or task.get("next_execution") or jetzt)
                 if "_online_faellig_seit" not in task:
                     task["_online_faellig_seit"] = seit
                 if jetzt - seit < _ONLINE_LISTE_MAX_WARTE_SEKUNDEN:
                     task["next_execution"] = jetzt + _ONLINE_LISTE_RETRY_SEKUNDEN
-                    if task.get("nachricht_ersetzen") and not task.get("letzte_nachricht_id"):
+                    if task.get("nachricht_ersetzen") and not task.get("letzte_nachricht_id") and not unbekannt:
                         # Noch gar keine Nachricht da: gleich posten, was bekannt ist. Die Namen traegt der
                         # naechste Versuch in dieselbe Nachricht ein - stumm warten saehe nach „kaputt“ aus.
                         geklappt, msg = await self._online_liste_ersetzen(conn, task, namen, gesamt)
@@ -8851,16 +8853,28 @@ class DayZBot(discord.Client):
             except discord.HTTPException:
                 return True, "Liste unverändert – keine Nachricht bearbeitet"
         embed = _mit_symbolen(_online_liste_embed(conn, namen, str(task.get("note") or ""), gesamt))
+        # Je Channel gemerkt, welche Nachricht die Liste ist. Wird die Aufgabe geloescht und neu angelegt,
+        # weiss die neue so noch, was sie ersetzen soll.
+        merk = dict(conn.get("online_liste_nachrichten") or {})
+        kanal_id = str(task["channel_id"])
+        alt = nachricht_id or merk.get(kanal_id)
         if nachricht_id:
             try:
-                nachricht = await ch.fetch_message(int(nachricht_id))
-                await nachricht.edit(embed=embed)
+                # Ohne vorher zu lesen: dafuer braeuchte der Bot „Nachrichtenverlauf anzeigen“. Fehlte das Recht,
+                # kam bisher jedes Mal eine neue Nachricht.
+                await ch.get_partial_message(int(nachricht_id)).edit(embed=embed)
                 task["letzte_spieler"] = namen
                 task["letzte_anzahl"] = gesamt
+                if merk.get(kanal_id) != str(nachricht_id):
+                    conn.set("online_liste_nachrichten", {**merk, kanal_id: str(nachricht_id)})
                 return True, "Nachricht ersetzt"
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException) as e:
+            except (discord.NotFound, discord.Forbidden) as e:
                 log.warning(f"[AUTO-AUFGABEN] {conn.name}: Online-Liste-Nachricht "
                            f"nicht bearbeitbar ({e}) – poste neu.")
+            except discord.HTTPException as e:
+                # Discord gerade gestoert: beim naechsten Termin wieder versuchen statt doppelt zu posten.
+                log.warning(f"[AUTO-AUFGABEN] {conn.name}: Online-Liste gerade nicht bearbeitbar ({e}).")
+                return True, "Discord nicht erreichbar – nächster Versuch beim nächsten Termin"
         try:
             neue = await ch.send(embed=embed)
         except discord.HTTPException as e:
@@ -8873,6 +8887,14 @@ class DayZBot(discord.Client):
         task["letzte_nachricht_id"] = str(neue.id)
         task["letzte_spieler"] = namen
         task["letzte_anzahl"] = gesamt
+        conn.set("online_liste_nachrichten", {**merk, kanal_id: str(neue.id)})
+        # „Ersetzen“ heisst: die vorige Liste in diesem Channel verschwindet - ausser eine andere Aufgabe pflegt sie.
+        if alt and not any(t is not task and isinstance(t, dict) and str(t.get("letzte_nachricht_id") or "") == str(alt)
+                           for t in _scheduled_tasks(conn)):
+            try:
+                await ch.get_partial_message(int(alt)).delete()
+            except discord.HTTPException:
+                pass                                        # schon weg
         return True, "Neue Nachricht gepostet"
 
     @scheduled_tasks_loop.before_loop
@@ -10377,7 +10399,7 @@ def _conn_store(conn: ServerConnection, key: str, value: Any, *, strict: bool = 
     # wortfilter: Regeln mit Mitglieds-IDs gehoeren genau einer Guild - ebenfalls nie nach config.json spiegeln.
     # gluecksrad: Preise mit Rollen-IDs einer Guild - ebenfalls nie nach config.json spiegeln.
     if key in ("eigene_npcs", "airstrikes", "ki_helfer", "airdrop_json", "social_feeds", "wortfilter", "gluecksrad", "live_karte", "kredite",
-               "verifizierung", "loadout_aus"):
+               "verifizierung", "loadout_aus", "online_liste_nachrichten"):
         return
     if connections.primary() is conn:
         cfg.config[key] = value
@@ -11414,6 +11436,25 @@ async def _a2s_spielerzahl(conn: ServerConnection) -> Optional[int]:
         return None
 
 
+async def _spielerzahl(conn: ServerConnection) -> Optional[int]:
+    """Spielerzahl fuer die Online-Liste. ``None`` = wirklich unbekannt, NIE gleichbedeutend mit 0.
+
+    Die Abfrage laeuft ueber UDP: ein einziges verlorenes Paket ist normal. Deshalb ein zweiter Versuch und
+    danach Nitrado. Deren 0 zaehlt nicht - die steht dort auch, wenn Nitrado den Server selbst nicht erreicht."""
+    for _ in range(2):
+        anzahl = await _a2s_spielerzahl(conn)
+        if anzahl is not None:
+            return anzahl
+    if conn.api is None:
+        return None
+    try:
+        info = await asyncio.wait_for(conn.api.get_info(), 10)
+        return int(((info or {}).get("query") or {}).get("player_current") or 0) or None
+    except Exception as e:  # noqa: BLE001 – Zugabe, darf den Post nie kippen
+        log.debug(f"[ONLINE] Nitrado-Spielerzahl ({conn.name}): {type(e).__name__}")
+        return None
+
+
 def _online_spieler_namen(positions: Dict[str, Dict],
                           max_age_seconds: int = 900,
                           max_connect_age_seconds: int = _ONLINE_CONNECT_MAX_ALTER
@@ -11508,14 +11549,18 @@ def _online_liste_embed(conn: ServerConnection, namen: List[str],
         # nach einem Bot-Neustart, bevor der naechste PlayerList-Block kam),
         # muss das auch so dastehen statt eine leere Liste vorzutaeuschen.
         beschreibung = _tx(sprache,
-                           f"{anzahl} Spieler laut Server – Namen aktuell nicht "
-                           f"bekannt (Log-Tracking noch nicht aufgebaut).",
-                           f"{anzahl} player(s) according to the server – names currently "
-                           f"unknown (log tracking not established yet).")
+                           "Die Namen stehen noch nicht im Server-Log.",
+                           "The names are not in the server log yet.")
+    elif gesamt is None:
+        # Keine Antwort ist nicht „niemand da“.
+        beschreibung = _tx(sprache, "Der Server antwortet gerade nicht, zum Beispiel wegen eines Neustarts.",
+                           "The server is not responding right now, for example because of a restart.")
     else:
         beschreibung = _tx(sprache, "Gerade ist niemand online.", "Nobody is online right now.")
+    unbekannt = gesamt is None and not namen
     e = discord.Embed(
-        title=_tx(sprache, f"📡 • Online-Liste • {anzahl} Spieler", f"📡 • Online list • {anzahl} players"),
+        title=(_tx(sprache, "📡 • Online-Liste", "📡 • Online list") if unbekannt
+               else _tx(sprache, f"📡 • Online-Liste • {anzahl} Spieler", f"📡 • Online list • {anzahl} players")),
         description=beschreibung,
         color=0x5865F2,
         timestamp=datetime.now(timezone.utc))
@@ -13541,7 +13586,7 @@ async def cmd_online(interaction: discord.Interaction,
     # Spieler eines FREMDEN Kunden zeigen.
     positions = dict(conn.parser.player_positions) if conn.parser else {}
     namen = _online_spieler_namen(positions)
-    gesamt = await _a2s_spielerzahl(conn)
+    gesamt = await _spielerzahl(conn)
     if gesamt == 0:
         namen = []
     elif gesamt is not None and len(namen) != gesamt:
@@ -57549,6 +57594,16 @@ def _aufgabe_kanal_problem(t: Dict) -> Optional[str]:
         return None
 
 
+def _namen_problem(conn: ServerConnection) -> Optional[str]:
+    """Warum der Online-Liste die Namen fehlen: ``log`` (Log nicht lesbar), ``playerlist`` (steht nicht im Log) oder None."""
+    parser = conn.parser
+    if conn.ftp is None or parser is None or conn.poll_zustand:
+        return "log"
+    if parser.player_positions or parser.playerlist_commits or conn.parser_hydrated:
+        return None
+    return "playerlist" if conn.hydrated_file else None
+
+
 def _scheduled_task_payload(t: Dict) -> Dict[str, Any]:
     meta = SCHEDULED_TASK_TYPES.get(t.get("task"), {})
     return {
@@ -57711,7 +57766,9 @@ async def list_scheduled_tasks(request: web.Request) -> web.Response:
         return denied
     _auto_restart_migrieren(_c)   # noch aktiver Alt-Plan aus /auto restart erscheint hier als Aufgabe
     zone, quelle = await _server_zeitzone(_c)
-    return ok({"tasks": [_scheduled_task_payload(t) for t in _scheduled_tasks(_c)],
+    namen_problem = _namen_problem(_c)
+    return ok({"tasks": [{**_scheduled_task_payload(t), "namen_problem": namen_problem if t.get("task") == "online_list" else None}
+                         for t in _scheduled_tasks(_c)],
                "task_types": [{"key": k, "label": v["label"],
                               "channel_pflicht": bool(v.get("channel_pflicht")),
                               "online_liste_optionen": bool(v.get("online_liste_optionen")),
@@ -66808,6 +66865,7 @@ _ASSET_KNOWN_HASHES: Dict[str, Tuple[str, ...]] = {
         "3e8f3446b769d3d35f95bf691ffdf82beebbaff95872170c285fb2869780f93f",
     ),
     "app.js": (
+        "a918420219c49d0536e55ceb1db31fb3d068b515145814cdc2e11739ddc8504e",
         "dbad0b2b7a8645615d6fe9e3ea304f6def98abb3e0f05ae58430ed2d972ea177",
         "cef2ba4c9374223f75e3a6a01cd3b86ffc1ac44c446629d773c66c33b1701ef5",
         "e06e8d4ebb00ba4cd50857fa97a67b484b1848315ef1f5d4d309408cc22d0356",
